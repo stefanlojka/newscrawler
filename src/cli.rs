@@ -369,7 +369,8 @@ async fn show(page: &Path, open: bool) {
 /// `newscrawler today` and `newscrawler topic`.
 async fn cmd_news(a: &Args, tools: &Tools) -> u8 {
     let wish = a.wish();
-    let ready = news::check(&wish).and_then(|()| Ok((news::name_of(&wish)?, place_of(a)?)));
+    let now = jiff::Timestamp::now();
+    let ready = news::check(&wish).and_then(|()| Ok((news::name_at(&wish, now)?, place_of(a)?)));
     let (name, place) = match ready {
         Ok(ready) => ready,
         Err(why) => {
@@ -377,7 +378,7 @@ async fn cmd_news(a: &Args, tools: &Tools) -> u8 {
             return 2;
         }
     };
-    let report = if a.cmd == "today" { news::today(tools, &wish).await } else { news::topic(tools, &wish).await };
+    let report = if a.cmd == "today" { news::today_at(tools, &wish, now).await } else { news::topic_at(tools, &wish, now).await };
     let report = match report {
         Ok(report) => report,
         Err(why) => {
@@ -525,7 +526,7 @@ async fn run(a: Args, trust: Trust) -> u8 {
         "login" => cmd_login(&cloud, a.no_browser).await,
         "search" | "find-tools" | "data" => cmd_cloud(&a, &cloud).await,
         "serve" => cmd_serve(a.serve_config(), tools, cloud).await,
-        "mcp" => cmd_mcp(tools, cloud, a.max_chars).await,
+        "mcp" => cmd_mcp(tools, cloud, a.max_chars, a.public_only).await,
         cmd => {
             eprintln!("unknown command {cmd}");
             say(HELP);

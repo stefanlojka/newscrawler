@@ -2,24 +2,27 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// The IPv4 address inside an IPv6 one: mapped, compatible, or translated by NAT64.
+/// The IPv4 address inside an IPv6 one: mapped, compatible, SIIT, or translated by NAT64.
 fn embedded(a: Ipv6Addr) -> Option<Ipv4Addr> {
     let [s0, s1, s2, s3, s4, s5, hi, lo] = a.segments();
     let v4 = Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
     match [s0, s1, s2, s3, s4, s5] {
-        [0, 0, 0, 0, 0, 0 | 0xffff] | [0x64, 0xff9b, 0, 0, 0, 0] => Some(v4),
+        [0, 0, 0, 0, 0, 0 | 0xffff] | [0, 0, 0, 0, 0xffff, 0] | [0x64, 0xff9b, 0, 0, 0, 0] => Some(v4),
         _ => None,
     }
 }
 
-/// Link-local and cloud metadata addresses (169.254.0.0/16, 100.100.100.200, fe80::/10), refused
-/// whatever the network policy, as Firecrawl Local's guard does.
+/// AWS EC2 IPv6 instance metadata service (IMDS).
+const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Link-local and cloud metadata addresses (169.254.0.0/16, 100.100.100.200, fe80::/10,
+/// fd00:ec2::254), refused whatever the network policy, as Firecrawl Local's guard does.
 pub fn never_reachable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => a.is_link_local() || a == Ipv4Addr::new(100, 100, 100, 200),
         IpAddr::V6(a) => match embedded(a) {
             Some(v4) => never_reachable(v4.into()),
-            None => a.is_unicast_link_local(),
+            None => a.is_unicast_link_local() || a == AWS_IMDS_V6,
         },
     }
 }
@@ -40,10 +43,10 @@ pub fn is_private(ip: IpAddr) -> bool {
                 || (x == 198 && (y == 18 || y == 19))
         }
         IpAddr::V6(a) => {
-            if a.is_loopback() || a.is_unspecified() || a.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+            let [s0, s1, s2, ..] = a.segments();
+            if a.is_loopback() || a.is_unspecified() || a.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || (s0 == 0x64 && s1 == 0xff9b && s2 == 1) {
                 return true;
             }
-            let [s0, s1, s2, ..] = a.segments();
             match embedded(a) {
                 Some(v4) => is_private(v4.into()),
                 // 6to4 has the IPv4 address after its prefix.
@@ -69,7 +72,17 @@ mod tests {
 
     #[test]
     fn link_local_and_metadata_addresses_are_never_reachable() {
-        for a in ["169.254.169.254", "100.100.100.200", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "::169.254.1.1", "fe80::1", "febf::1"] {
+        for a in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "::169.254.1.1",
+            "fe80::1",
+            "febf::1",
+            "fd00:ec2::254",
+        ] {
             assert!(never_reachable(a.parse().unwrap()) && is_private(a.parse().unwrap()), "{a}");
         }
         for a in ["127.0.0.1", "93.184.215.14", "10.0.0.1", "2606:4700::1111"] {
@@ -99,6 +112,8 @@ mod tests {
             "2002:0a00:0001::",
             "ff02::1",
             "64:ff9b::5db8:d70e",
+            "64:ff9b:1::1",
+            "::ffff:0:10.0.0.1",
         ] {
             assert!(is_private(a.parse().unwrap()), "{a}");
         }

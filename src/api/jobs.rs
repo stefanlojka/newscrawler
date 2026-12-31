@@ -79,6 +79,9 @@ fn list_of(items: &[String]) -> String {
     format!("[{}]", items.join(","))
 }
 
+/// Maximum jobs kept in memory at once. Finished jobs are evicted oldest-first when full.
+const JOBS_MAX: usize = 1000;
+
 impl Jobs {
     pub fn new(config: Config) -> Jobs {
         Jobs { config, made: 0, held: 0, jobs: vec![] }
@@ -101,6 +104,14 @@ impl Jobs {
         self.expire(now_ms);
         let reply = match call {
             JobCall::Start { crawl, path, host, target, invalid, warnings } => {
+                if self.jobs.len() >= JOBS_MAX {
+                    if let Some(pos) = self.jobs.iter().position(|j| j.state != State::Scraping) {
+                        let old = self.jobs.remove(pos);
+                        self.held = self.held.saturating_sub(old.held);
+                    } else {
+                        return (fault_reply(&Fault::new("TOO_MANY_JOBS", format!("This server runs at most {JOBS_MAX} jobs at once."))), None);
+                    }
+                }
                 let id = self.new_id();
                 let mut o = success();
                 o.text("id", &id);
@@ -116,8 +127,8 @@ impl Jobs {
                 return (Reply::ok(&o), Some(id));
             }
             JobCall::Status { id, path, host, skip, limit } => self.status(&id, &path, &host, skip, limit, now_ms),
-            JobCall::Errors { id } => self.errors(&id, now_ms),
-            JobCall::Cancel { id } => self.cancel(&id, now_ms),
+            JobCall::Errors { id, path } => self.errors(&id, &path, now_ms),
+            JobCall::Cancel { id, path } => self.cancel(&id, &path, now_ms),
             JobCall::Active => self.active(),
         };
         (reply, None)
@@ -154,6 +165,7 @@ impl Jobs {
         o.text("expiresAt", &time_text(now_ms.saturating_add(ttl)));
         o.raw("errors", &list_of(&job.crawl.errors.iter().map(|e| fault_fields(e).object()).collect::<Vec<_>>()));
         let mut notes = job.warnings.clone();
+        notes.extend(job.crawl.told.iter().cloned());
         if !job.crawl.blocked.is_empty() && n == 0 && job.state == State::Completed {
             notes.push("The site's robots.txt does not allow this crawl, so there are no pages. ignoreRobotsTxt crawls it anyway.".into());
         }
@@ -162,10 +174,10 @@ impl Jobs {
         }
         let from = skip.min(n);
         let mut to = from;
-        let mut bytes = 0;
+        let mut bytes: usize = 0;
         // Always one, however large.
-        while to < n && to - from < limit && (to == from || bytes + job.docs[to].len() <= room) {
-            bytes += job.docs[to].len();
+        while to < n && to - from < limit && (to == from || bytes.saturating_add(job.docs[to].len()) <= room) {
+            bytes = bytes.saturating_add(job.docs[to].len());
             to += 1;
         }
         if to < n && limit > 0 {
@@ -176,8 +188,8 @@ impl Jobs {
         Reply::ok(&o)
     }
 
-    fn errors(&mut self, id: &str, now_ms: u64) -> Reply {
-        let Some(job) = self.touch(id, now_ms) else { return job_missing() };
+    fn errors(&mut self, id: &str, path: &str, now_ms: u64) -> Reply {
+        let Some(job) = self.touch(id, now_ms).filter(|j| j.path == path) else { return job_missing() };
         let faults: Vec<String> = job
             .crawl
             .errors
@@ -197,8 +209,8 @@ impl Jobs {
         Reply::ok(&o)
     }
 
-    fn cancel(&mut self, id: &str, now_ms: u64) -> Reply {
-        let Some(job) = self.touch(id, now_ms) else { return job_missing() };
+    fn cancel(&mut self, id: &str, path: &str, now_ms: u64) -> Reply {
+        let Some(job) = self.touch(id, now_ms).filter(|j| j.path == path) else { return job_missing() };
         if job.state == State::Scraping {
             job.state = State::Cancelled;
             job.crawl.stop();
@@ -254,7 +266,7 @@ impl Jobs {
         job.held += size;
         self.held += size;
         if self.held > self.config.held_bytes {
-            self.make_room(id);
+            self.make_room(id, now_ms);
         }
         true
     }
@@ -265,7 +277,7 @@ impl Jobs {
     }
 
     /// Drops finished jobs, oldest first, and stops job `id` when that is not enough.
-    fn make_room(&mut self, id: &str) {
+    fn make_room(&mut self, id: &str, now_ms: u64) {
         let most = self.config.held_bytes;
         let mut held = self.held;
         self.jobs.retain(|j| {
@@ -278,8 +290,10 @@ impl Jobs {
             && let Some(job) = self.find(id)
         {
             job.state = State::Failed;
+            job.touched_ms = now_ms;
             job.crawl.stop();
-            job.warnings.push(format!("Stopped early: this server keeps at most {} MB of results in memory.", most / 1_048_576));
+            let cap = if most >= 1_048_576 { format!("{} MB", most / 1_048_576) } else { format!("{most} bytes") };
+            job.warnings.push(format!("Stopped early: this server keeps at most {cap} of results in memory."));
         }
     }
 

@@ -13,7 +13,7 @@
     show(root.dataset.theme);
   });
   document.addEventListener("click", (e) => {
-    const b = e.target.closest(".theme button");
+    const b = e.target instanceof Element ? e.target.closest(".theme button") : null;
     if (!b) return;
     show(b.value);
     try { localStorage.setItem("theme", b.value); } catch {}

@@ -448,3 +448,78 @@ fn the_home_page_with_and_without_its_slash_is_one_page() {
     assert_eq!(run(spec(), &pages), ["/", "/a", "?q=1"]);
     assert_eq!(mapped(map_spec(), &pages, ""), ["https://e.com", "https://e.com/a", "https://e.com?q=1", "https://docs.e.com"]);
 }
+
+#[test]
+fn combined_patterns_respect_memory_budget_and_scope_prefix_is_utf8_safe() {
+    let heavy: Vec<String> = (0..200).map(|_| ".{400}.{400}".to_owned()).collect();
+    let err = patterns(&heavy).unwrap_err();
+    assert_eq!(err.code, "BAD_REQUEST");
+    assert_eq!(scope_prefix("ä.html"), "");
+    assert_eq!(scope_prefix("index.html"), "");
+    assert_eq!(scope_prefix("/docs/index.html"), "/docs/");
+}
+
+#[test]
+fn robots_txt_is_fetched_and_enforced_for_subdomains_and_external_hosts() {
+    let pages = site_of(&[
+        ("/robots.txt", "User-agent: *\nDisallow: /secret\n"),
+        ("/", "https://docs.e.com/ok https://docs.e.com/private https://other.com/ok https://other.com/nope"),
+        ("https://docs.e.com/robots.txt", "User-agent: *\nDisallow: /private\n"),
+        ("https://docs.e.com/ok", ""),
+        ("https://docs.e.com/private", ""),
+        ("https://other.com/robots.txt", "User-agent: *\nDisallow: /nope\n"),
+        ("https://other.com/ok", ""),
+        ("https://other.com/nope", ""),
+    ]);
+    let mut c = new(CrawlSpec { subdomains: true, external: true, ..spec() });
+    let got = drive(&mut c, &pages, 4);
+    assert!(got.contains(&"https://docs.e.com/ok".to_owned()));
+    assert!(!got.contains(&"https://docs.e.com/private".to_owned()));
+    assert!(got.contains(&"https://other.com/ok".to_owned()));
+    assert!(!got.contains(&"https://other.com/nope".to_owned()));
+    assert!(c.blocked.contains(&"https://docs.e.com/private".to_owned()));
+    assert!(c.blocked.contains(&"https://other.com/nope".to_owned()));
+}
+
+#[test]
+fn canonical_query_redirects_max_depth_zero_subpath_sitemaps_and_cdata_sitemaps() {
+    // canonical preserves trailing slash in query values, trims non-root path slashes before query, and normalizes host/port.
+    assert_eq!(canonical("https://e.com/page?next=/"), "https://e.com/page?next=/");
+    assert_eq!(canonical("https://e.com/docs/?utm=1"), "https://e.com/docs?utm=1");
+    assert_eq!(canonical("https://E.COM:443/a/"), "https://e.com/a");
+
+    // Redirect adding a query parameter under ignoreQueryParameters must not drop the page.
+    let redir = site_of(&[("/", "-> /?lang=en"), ("/?lang=en", "/next"), ("/next", "")]);
+    assert_eq!(run(CrawlSpec { ignore_query: true, sitemap: SitemapUse::Skip, ..spec() }, &redir), ["/?lang=en", "/next"]);
+
+    // maxDepth: 0 must not crawl sitemap URLs at depth 1.
+    let with_map =
+        site_of(&[("/sitemap.xml", "<urlset><url><loc>https://e.com/from-map</loc></url></urlset>"), ("/", "/linked"), ("/from-map", ""), ("/linked", "")]);
+    assert_eq!(run(CrawlSpec { max_depth: 0, ..spec() }, &with_map), ["/"]);
+
+    // Subpath crawl must not drop /docs/ URLs behind out-of-scope /blog/ sitemap URLs.
+    let mut sub_entries = String::from("<urlset>");
+    for i in 0..50 {
+        sub_entries.push_str(&format!("<url><loc>https://e.com/blog/{i}</loc></url>"));
+    }
+    sub_entries.push_str("<url><loc>https://e.com/docs/guide</loc></url></urlset>");
+    let sub_site = site_of(&[("/sitemap.xml", &sub_entries), ("/docs/", ""), ("/docs/guide", "")]);
+    assert_eq!(run(CrawlSpec { url: "https://e.com/docs/".into(), limit: 5, ..spec() }, &sub_site), ["/docs/", "/docs/guide"]);
+
+    // Sitemap parser keeps CDATA entities literal, ignores XML comments, handles namespaces, and checks root for is_index.
+    let xml = r#"<!-- <sitemapindex><loc>https://e.com/commented</loc></sitemapindex> -->
+<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sm:url><sm:loc><![CDATA[https://e.com/?a=1&amp;b=2]]></sm:loc></sm:url>
+  <sm:url><sm:loc>https://e.com/x&amp;y</sm:loc></sm:url>
+</sm:urlset>"#;
+    let parsed = read_sitemap(xml);
+    assert!(!parsed.is_index);
+    assert_eq!(parsed.urls, ["https://e.com/?a=1&amp;b=2", "https://e.com/x&y"]);
+
+    // recall rejects credentialed URLs and requires take_notes().
+    let mut plain_c = new(spec());
+    assert!(!plain_c.recall(&Note::Found { url: "https://e.com/a".into(), depth: 1, hops: 0 }));
+    plain_c.take_notes();
+    assert!(!plain_c.recall(&Note::Found { url: "https://u:p@e.com/a".into(), depth: 1, hops: 0 }));
+    assert!(!plain_c.recall(&Note::Blocked { url: "https://u:p@e.com/a".into(), depth: 1 }));
+}

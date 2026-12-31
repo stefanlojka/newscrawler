@@ -177,3 +177,27 @@ async fn exports_are_written_to_a_file_and_shown_when_they_fit() {
         }
     }
 }
+
+#[test]
+fn subrange_batch_cancel_promotes_deduped_dependents_and_running_dedup_tracks_state() {
+    use super::super::batch::{Batches, Op, State};
+    let mut b = Batches::default();
+    let op = |id: &str, url: &str| Op::new(id.into(), url.into(), String::new(), json!({}), String::new(), url.into(), 1);
+    b.create_with_ops("j1", json!(null), vec![op("o0", "https://a.com/1"), op("o1", "https://a.com/2")], 4, 1).unwrap();
+    // Append a second slice containing a duplicate of o0.
+    b.add("j1", vec![op("o2", "https://a.com/1")], 0, 2).unwrap();
+    assert_eq!(b.left("j1", 0, Some(2)), 2);
+    assert_eq!(b.left("j1", 2, Some(3)), 1);
+    // Cancel only slice 0..2: o0 is cancelled, and o2 (outside 0..2) must be promoted to source=None so it can run.
+    assert_eq!(b.cancel("j1", 0, Some(2), 3), 2);
+    assert_eq!(b.left("j1", 0, Some(2)), 0);
+    assert_eq!(b.left("j1", 2, Some(3)), 1);
+    let job = b.take(4).expect("promoted duplicate must be schedulable");
+    assert_eq!(b.find("j1").unwrap().ops[2].state, State::Running);
+    // Deduping against a Running op must mark the new op Running (not Queued).
+    b.add("j1", vec![op("o3", "https://a.com/1")], 0, 5).unwrap();
+    assert_eq!(b.find("j1").unwrap().ops[3].state, State::Running);
+    b.land(&job, Ok("{}".into()), 6);
+    assert_eq!(b.find("j1").unwrap().ops[2].state, State::Completed);
+    assert_eq!(b.find("j1").unwrap().ops[3].state, State::Completed);
+}

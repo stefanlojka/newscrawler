@@ -128,4 +128,7 @@ fn what_makes_a_crawl_another_one_is_which_pages_it_takes_and_what_of_them_in_an
         "--tls12",
     ];
     assert!(parse(&same).crawl_terms().is_empty());
+    // `--` terminates flag parsing so targets starting with `-` work.
+    let dash = parse(&["topic", "--", "-foo", "--bar"]);
+    assert!(dash.bad.is_none() && dash.targets == ["-foo", "--bar"]);
 }

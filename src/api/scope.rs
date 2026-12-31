@@ -1,7 +1,7 @@
 //! URLs: one spelling for each page, and which ones belong to a crawl.
 
 use super::{Fault, bad};
-use regex::Regex;
+use regex::{RegexBuilder, RegexSet, RegexSetBuilder};
 use url::{Host, Url};
 
 /// A host without a leading "www." or a final dot, in lower case.
@@ -45,11 +45,25 @@ pub(super) fn up_to(u: &str, mark: char) -> &str {
     u.split(mark).next().unwrap_or(u)
 }
 
-/// No fragment, and no trailing slash except on the root.
+/// No fragment, normalized host/default port, and no trailing slash on non-root paths.
 pub fn canonical(u: &str) -> String {
     let t = up_to(u, '#');
-    let Ok(p) = Url::parse(t) else { return String::new() };
-    if p.path() == "/" { t.to_owned() } else { t.strip_suffix('/').unwrap_or(t).to_owned() }
+    let Ok(mut p) = Url::parse(t) else { return String::new() };
+    p.set_fragment(None);
+    if p.path() != "/" && p.path().ends_with('/') {
+        let trimmed = p.path().trim_end_matches('/').to_owned();
+        p.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
+    }
+    let mut out: String = p.into();
+    // Preserve root URLs without a trailing slash when written that way (e.g. "https://e.com" or "https://e.com?q=1").
+    let no_root_slash = t.find("://").is_some_and(|i| !t[i + 3..].split('?').next().unwrap_or_default().contains('/'));
+    if no_root_slash
+        && let Some(i) = out.find("://")
+        && let Some(rel) = out[i + 3..].find('/')
+    {
+        out.remove(i + 3 + rel);
+    }
+    out
 }
 
 fn has_login(u: &Url) -> bool {
@@ -135,8 +149,11 @@ pub fn scope_prefix(path: &str) -> String {
     if path.ends_with('/') {
         return path.to_owned();
     }
-    let slash = path.rfind('/').unwrap_or(0);
-    if path[slash..].contains('.') { path[..=slash].to_owned() } else { format!("{path}/") }
+    match path.rfind('/') {
+        Some(slash) if path[slash..].contains('.') => path[..=slash].to_owned(),
+        None if path.contains('.') => String::new(),
+        _ => format!("{path}/"),
+    }
 }
 
 /// Which links a crawl follows.
@@ -150,37 +167,45 @@ pub struct Scope {
     pub(super) subdomains: bool,
     pub(super) external: bool,
     pub(super) full_url: bool,
-    pub(super) includes: Vec<Regex>,
-    pub(super) excludes: Vec<Regex>,
+    pub(super) includes: RegexSet,
+    pub(super) excludes: RegexSet,
 }
 
 const PATTERN_MAX: usize = 2000;
 const PATTERNS_MAX: usize = 1000;
+const PATTERNS_SIZE_MAX: usize = 2 * 1024 * 1024;
 
 /// Patterns are searched for anywhere in the path unless they are anchored, and run in linear time.
-pub(super) fn patterns<S: AsRef<str>>(list: &[S]) -> Result<Vec<Regex>, Fault> {
+/// Compiled together into one `RegexSet` with a bounded total NFA/DFA memory budget.
+pub(super) fn patterns<S: AsRef<str>>(list: &[S]) -> Result<RegexSet, Fault> {
     if list.len() > PATTERNS_MAX {
         return Err(bad(format!("At most {PATTERNS_MAX} path patterns are taken.")));
     }
     let refused = |p: &str, why: &str| bad(format!("Invalid path pattern '{}': {why}.", clip(p)));
-    list.iter()
-        .map(|p| {
-            let p = p.as_ref();
-            if p.len() > PATTERN_MAX {
-                return Err(refused(p, &format!("it is longer than {PATTERN_MAX} bytes")));
+    for p in list {
+        let p = p.as_ref();
+        if p.len() > PATTERN_MAX {
+            return Err(refused(p, &format!("it is longer than {PATTERN_MAX} bytes")));
+        }
+    }
+    match RegexSetBuilder::new(list).size_limit(PATTERNS_SIZE_MAX).dfa_size_limit(PATTERNS_SIZE_MAX).build() {
+        Ok(set) => Ok(set),
+        Err(_) => {
+            for p in list {
+                let p = p.as_ref();
+                if let Err(e) = RegexBuilder::new(p).size_limit(PATTERNS_SIZE_MAX).dfa_size_limit(PATTERNS_SIZE_MAX).build() {
+                    let text = e.to_string();
+                    let last = text.lines().last().unwrap_or_default().trim();
+                    return Err(refused(p, last.strip_prefix("error: ").unwrap_or(last).trim_end_matches('.')));
+                }
             }
-            // The parser draws the pattern with a mark under the mistake, and says what it is last.
-            Regex::new(p).map_err(|e| {
-                let text = e.to_string();
-                let last = text.lines().last().unwrap_or_default().trim();
-                refused(p, last.strip_prefix("error: ").unwrap_or(last).trim_end_matches('.'))
-            })
-        })
-        .collect()
+            Err(bad("The path patterns are too complex."))
+        }
+    }
 }
 
-pub(super) fn any_match(list: &[Regex], text: &str) -> bool {
-    list.iter().any(|m| m.is_match(text))
+pub(super) fn any_match(list: &RegexSet, text: &str) -> bool {
+    list.is_match(text)
 }
 
 impl Scope {

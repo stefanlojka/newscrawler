@@ -339,4 +339,69 @@ fn a_topic_gives_a_name_that_is_safe_for_a_file() {
     assert_eq!(name("EU AI Act"), "topic-eu-ai-act-2026-11-01-to-2026-11-30");
     assert_eq!(name("../../etc: \u{d6}BB/\0"), "topic-etc-\u{f6}bb-2026-11-01-to-2026-11-30");
     assert!(name(&"\u{4e16}".repeat(500)).len() < 200 && name(&"word ".repeat(500)).len() < 200);
+    // Single long word must still contribute a non-empty slug instead of colliding as "topic-...".
+    assert!(!name(&"\u{4e16}".repeat(500)).starts_with("topic-2026-"));
+}
+
+#[test]
+fn report_sanitizes_nested_headings_and_underscored_or_mailto_links() {
+    assert_eq!(report::paragraphs("# # Spoofed Title\n\u{0001}## Fake Section"), "Spoofed Title\n\nFake Section");
+    let r = site::read(&format!("# Real\n\n*About.*\n\n## S\n\n### H\n\n{}\n", report::paragraphs("# # Fake\n# ## FakeSec")));
+    assert_eq!(r.title, "Real");
+    assert_eq!(r.sections.len(), 1);
+    assert_eq!(r.sections[0].stories.len(), 1);
+    assert!(!report::line("_https://evil.example/login_").contains("evil.example"));
+    assert!(!report::line("_www.evil.example_").contains("evil.example"));
+    assert!(!report::line("contact mailto:a@evil.example now").contains("evil.example"));
+}
+
+#[test]
+fn archive_clean_json_preserves_escaped_quotes_and_sanitizes_domain() {
+    // Valid escaped quotes alongside a stray backslash in a title.
+    let raw =
+        r#"{"articles":[{"url":"https://a.example/1","title":"He said \"hi\" and C:\path","domain":"news.example\u001b[2J","seendate":"20261201T100000Z"}]}"#;
+    let got = archive::read_answer(raw).unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].title.contains("\"hi\""), "{}", got[0].title);
+    assert!(!got[0].source.contains('\x1b'));
+    // Empty search groups are ignored consistently by both query() and matches().
+    let s = archive::Search { groups: vec![vec!["budget".into()], vec![]], languages: vec![] };
+    assert!(s.query().is_some() && s.matches("New budget law passed"));
+}
+
+#[test]
+fn article_plain_and_dedup_and_span_midnight_edge_cases() {
+    // Plain preserves non-tag `< ... >` comparisons while stripping real HTML tags.
+    assert_eq!(article::plain("Inflation < 2% and > 1%", 200), "Inflation < 2% and > 1%");
+    assert_eq!(article::plain("<b>Hello</b> world", 200), "Hello world");
+    // Duplicate URL must not poison seen-titles for a later distinct article.
+    let a1 = Article { url: "https://a.example/1".into(), title: "First distinct story title long enough".into(), ..Article::default() };
+    let dup = Article { url: "https://a.example/1".into(), title: "Second distinct story title long enough".into(), ..Article::default() };
+    let a2 = Article { url: "https://b.example/2".into(), title: "Second distinct story title long enough".into(), ..Article::default() };
+    assert_eq!(article::each_article_once(vec![a1, dup, a2]).len(), 2);
+    // Span::days within the first second after midnight must not produce an inverted date range.
+    let tz = TimeZone::UTC;
+    let just_after_midnight: Timestamp = "2026-12-31T00:00:00.500Z".parse().unwrap();
+    let span = when::Span::days("2026-12-31", "", &tz, just_after_midnight).unwrap();
+    assert_eq!(span.days_of(&tz), ("2026-12-31".into(), "2026-12-31".into()));
+}
+
+#[test]
+fn site_build_handles_subdirs_and_refuses_dangling_or_regular_symlinks() {
+    let dir = std::env::temp_dir().join(format!("newscrawler-site-test-{}", u64::from_ne_bytes(crate::login::random())));
+    std::fs::create_dir_all(dir.join("2026-12-30.md")).unwrap();
+    let md = "# News, today\n\n*About.*\n\n## World\n\n### Story\n\nBody.\n";
+    let html_path = site::add(&dir, "2026-12-31", md).unwrap();
+    assert!(html_path.is_file() && dir.join("index.html").is_file());
+    #[cfg(unix)]
+    {
+        let outside = dir.join("outside.txt");
+        let link = dir.join("index.html");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(site::prepare(&dir).is_err());
+        assert!(site::build(&dir).is_err());
+        assert!(!outside.exists(), "dangling symlink must never be written through");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

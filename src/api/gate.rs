@@ -22,16 +22,42 @@ pub struct Caller {
     pub authorization: String,
 }
 
+/// Parses a strict `host[:port]` or `[ipv6][:port]` authority into its normalized host name.
+/// Rejects userinfo (`@`), paths/queries/fragments, whitespace, and non-numeric or out-of-range ports.
+fn authority_host(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.bytes().any(|b| b <= 0x20 || b == 0x7f || b"@/?#\\".contains(&b)) {
+        return None;
+    }
+    let a = authority.to_lowercase();
+    let valid_port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    if a.starts_with('[') {
+        let close = a.find(']')?;
+        let host = &a[..=close];
+        let rest = &a[close + 1..];
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(valid_port) {
+            return None;
+        }
+        return (host.len() > 2).then(|| host.to_owned());
+    }
+    if a.contains(['[', ']']) {
+        return None;
+    }
+    let host = match a.split_once(':') {
+        Some((h, p)) if valid_port(p) => h,
+        Some(_) => return None,
+        None => a.as_str(),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 /// The host of `name:port` or `[address]:port` in lower case, without a final dot.
 pub fn host_name(authority: &str) -> String {
-    let a = authority.to_lowercase();
-    let from = if a.starts_with('[') { a.find(']').unwrap_or(0) } else { 0 };
-    let name = &a[..a[from..].find(':').map_or(a.len(), |i| from + i)];
-    name.strip_suffix('.').unwrap_or(name).to_owned()
+    authority_host(authority).unwrap_or_default()
 }
 
 fn ours(authority: &str, hosts: &[String]) -> bool {
-    let name = host_name(authority);
+    let Some(name) = authority_host(authority) else { return false };
     matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") || hosts.contains(&name)
 }
 
@@ -40,9 +66,10 @@ fn ours(authority: &str, hosts: &[String]) -> bool {
 /// Host.
 pub fn local_caller(host: &str, origin: &str, hosts: &[String]) -> bool {
     let from = origin.to_lowercase();
-    let page = from.strip_prefix("http://").or(from.strip_prefix("https://")).unwrap_or(&from);
+    let origin_ok =
+        if from.is_empty() { true } else { from.strip_prefix("http://").or_else(|| from.strip_prefix("https://")).is_some_and(|page| ours(page, hosts)) };
     // HTTP/1.0 programs may send no Host; browsers always do.
-    (host.is_empty() || ours(host, hosts)) && (from.is_empty() || ours(page, hosts))
+    (host.is_empty() || ours(host, hosts)) && origin_ok
 }
 
 /// The token of an Authorization header, or "".
@@ -60,7 +87,7 @@ pub fn from_elsewhere(fetch_site: &str) -> bool {
 
 /// Whether a Content-Type is one that a web page cannot send to another site without asking it first.
 pub fn is_json_type(content_type: &str) -> bool {
-    content_type.to_lowercase().trim().starts_with("application/json")
+    content_type.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
 }
 
 impl Gate {

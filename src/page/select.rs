@@ -3,6 +3,7 @@
 
 use super::tree::*;
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Match {
@@ -73,6 +74,9 @@ pub struct Selectors {
     /// Whether siblings are counted, and those of the same kind.
     counts: bool,
     kinds: bool,
+    /// Whether any selector in this chunk checks `id` or `class`.
+    uses_id: bool,
+    uses_class: bool,
 }
 
 /// A selector that cannot be used, and why.
@@ -92,7 +96,7 @@ pub fn read_selectors<S: AsRef<str>>(list: &[S]) -> Result<Vec<Selectors>, BadSe
     let mut now = Selectors::default();
     let mut seen = 0;
     for text in list {
-        let mut p = Reader { text: text.as_ref(), t: text.as_ref().as_bytes(), at: 0, counts: false, kinds: false };
+        let mut p = Reader { text: text.as_ref(), t: text.as_ref().as_bytes(), at: 0, counts: false, kinds: false, uses_id: false, uses_class: false };
         p.blanks();
         if p.done() {
             continue;
@@ -112,6 +116,8 @@ pub fn read_selectors<S: AsRef<str>>(list: &[S]) -> Result<Vec<Selectors>, BadSe
             now.parts.extend(parts);
             now.counts |= p.counts;
             now.kinds |= p.kinds;
+            now.uses_id |= p.uses_id;
+            now.uses_class |= p.uses_class;
             if p.done() {
                 break;
             }
@@ -131,6 +137,8 @@ struct Reader<'a> {
     at: usize,
     counts: bool,
     kinds: bool,
+    uses_id: bool,
+    uses_class: bool,
 }
 
 fn name_byte(b: u8) -> bool {
@@ -195,9 +203,8 @@ impl Reader<'_> {
                 self.at += 1;
             }
             if digits > 0 {
-                if let Some(c) = char::from_u32(code) {
-                    push_char(&mut out, c);
-                }
+                let c = if code == 0 { '\u{fffd}' } else { char::from_u32(code).unwrap_or('\u{fffd}') };
+                push_char(&mut out, c);
                 if !self.done() && is_ws(self.peek()) {
                     self.at += 1;
                 }
@@ -253,8 +260,14 @@ impl Reader<'_> {
             }
             self.at += 1;
             c.tests.push(match b {
-                b'#' => Test::Id(self.name()?),
-                b'.' => Test::Class(self.name()?),
+                b'#' => {
+                    self.uses_id = true;
+                    Test::Id(self.name()?)
+                }
+                b'.' => {
+                    self.uses_class = true;
+                    Test::Class(self.name()?)
+                }
                 b'[' => self.attribute()?,
                 _ => self.pseudo(depth)?,
             });
@@ -289,25 +302,42 @@ impl Reader<'_> {
         self.blanks();
         let q = self.peek();
         let value = if q == b'"' || q == b'\'' {
-            let e = find_byte(self.t, self.at + 1, self.t.len(), q);
-            if e >= self.t.len() {
+            self.at += 1;
+            let mut out = Vec::new();
+            let mut closed = false;
+            while !self.done() {
+                let ch = self.peek();
+                if ch == q {
+                    self.at += 1;
+                    closed = true;
+                    break;
+                }
+                if ch == b'\\' && self.at + 1 < self.t.len() {
+                    self.at += 1;
+                    out.push(self.peek());
+                    self.at += 1;
+                    continue;
+                }
+                out.push(ch);
+                self.at += 1;
+            }
+            if !closed {
                 return Err(self.bad("a quote is not closed"));
             }
-            let v = String::from_utf8_lossy(&self.t[self.at + 1..e]).into_owned();
-            self.at = e + 1;
-            v
+            String::from_utf8_lossy(&out).into_owned()
         } else {
             self.name()?
         };
         self.blanks();
         let any_case = self.take(b'i') || self.take(b'I');
         if !any_case {
-            self.take(b's');
+            let _ = self.take(b's') || self.take(b'S');
         }
         self.blanks();
         if !self.take(b']') {
             return Err(self.bad("a ']' is missing"));
         }
+        let value = if any_case && how == Match::Within { value.to_lowercase() } else { value };
         Ok(Test::Attribute { name, how, value, any_case })
     }
 
@@ -366,8 +396,16 @@ impl Reader<'_> {
     fn every(&mut self) -> Read<(i64, i64)> {
         self.blanks();
         let e = find_byte(self.t, self.at, self.t.len(), b')');
-        let s = text_of(self.t[self.at..e].iter().filter(|&&b| !is_ws(b)).map(u8::to_ascii_lowercase).collect());
+        let raw = &self.t[self.at..e];
         self.at = e;
+        // Reject missing +/- sign separated by whitespace, e.g. `2n 1`.
+        if let Some(n_pos) = raw.iter().position(|&b| b == b'n' || b == b'N') {
+            let after_n = raw[n_pos + 1..].trim_ascii_start();
+            if !after_n.is_empty() && !matches!(after_n[0], b'+' | b'-') {
+                return Err(self.bad(format!("'{}' is not a rule", String::from_utf8_lossy(raw.trim_ascii()))));
+            }
+        }
+        let s = text_of(raw.iter().filter(|&&b| !is_ws(b)).map(u8::to_ascii_lowercase).collect());
         if s == "odd" {
             return Ok((2, 1));
         }
@@ -449,6 +487,16 @@ struct Subject<'a> {
     childless: bool,
 }
 
+fn attr_str<'a>(h: &'a [u8], span: Span) -> Cow<'a, str> {
+    let raw = span.of(h);
+    if !raw.contains(&b'&')
+        && let Ok(s) = std::str::from_utf8(raw)
+    {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(value(h, span))
+}
+
 fn value_matches(v: &str, how: Match, want: &str, any_case: bool) -> bool {
     let same = |a: &[u8]| if any_case { a.eq_ignore_ascii_case(want.as_bytes()) } else { a == want.as_bytes() };
     let (b, n) = (v.as_bytes(), want.len());
@@ -460,7 +508,14 @@ fn value_matches(v: &str, how: Match, want: &str, any_case: bool) -> bool {
         Match::Start => n > 0 && b.len() >= n && same(&b[..n]),
         Match::End => n > 0 && b.len() >= n && same(&b[b.len() - n..]),
         Match::Within if n == 0 => false,
-        Match::Within if any_case => v.to_lowercase().contains(&want.to_lowercase()),
+        // `want` is already pre-lowercased at parse time for `any_case`.
+        Match::Within if any_case => {
+            if want.is_ascii() {
+                has_ci(b, want.as_bytes())
+            } else {
+                v.to_lowercase().contains(want)
+            }
+        }
         Match::Within => v.contains(want),
     }
 }
@@ -470,11 +525,11 @@ fn is_match(s: &Subject, c: &Compound) -> bool {
         return false;
     }
     c.tests.iter().all(|x| match x {
-        Test::Id(id) => s.id.on && value(s.h, s.id) == *id,
-        Test::Class(name) => s.class.on && value_matches(&value(s.h, s.class), Match::Word, name, false),
+        Test::Id(id) => s.id.on && attr_str(s.h, s.id) == id.as_str(),
+        Test::Class(name) => s.class.on && value_matches(&attr_str(s.h, s.class), Match::Word, name, false),
         Test::Attribute { name, how, value: want, any_case } => {
             let v = node_attr(s.h, s.node, *name);
-            v.on && value_matches(&value(s.h, v), *how, want, *any_case)
+            v.on && value_matches(&attr_str(s.h, v), *how, want, *any_case)
         }
         Test::Nth { step, offset, from_end, of_type } => {
             let place = match (of_type, from_end) {
@@ -507,8 +562,8 @@ pub(super) fn select(h: &[u8], t: &Tree, sets: &[Selectors]) -> Vec<bool> {
             let x = Subject {
                 h,
                 node,
-                id: node_attr(h, node, K_ID),
-                class: node_attr(h, node, K_CLASS),
+                id: if s.uses_id { node_attr(h, node, K_ID) } else { Span::default() },
+                class: if s.uses_class { node_attr(h, node, K_CLASS) } else { Span::default() },
                 place: places.get(i).copied().unwrap_or_default(),
                 childless: node.end() == i + 1,
             };

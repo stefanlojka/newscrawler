@@ -35,8 +35,9 @@ fn brackets_fit(tex: &[u8]) -> bool {
 
 /// Pushes LaTeX on one line, with nothing in it that Markdown or HTML would take for its own.
 fn push_tex(out: &mut Vec<u8>, v: &[u8], in_table: bool, balanced: bool) {
-    for (i, &b) in v.iter().enumerate() {
-        let escaped = i > 0 && v[i - 1] == b'\\';
+    let mut bs_run = 0usize;
+    for &b in v {
+        let escaped = bs_run % 2 == 1;
         match b {
             _ if is_ws(b) => {
                 if last(out) != b' ' {
@@ -57,6 +58,7 @@ fn push_tex(out: &mut Vec<u8>, v: &[u8], in_table: bool, balanced: bool) {
                 out.push(b);
             }
         }
+        bs_run = if b == b'\\' { bs_run + 1 } else { 0 };
     }
     // One left at the end would take the dollar sign with it.
     if last(out) == b'\\' {
@@ -102,7 +104,9 @@ fn push_parts(c: &mut Place, out: &mut Vec<u8>, h: &[u8], t: &Tree, i: usize) {
             continue;
         }
         if x.tag == 0 {
-            out.extend(x.trimmed(h).iter().filter(|&&b| b != b'{' && b != b'}'));
+            let mut decoded = Vec::new();
+            push_text(&mut decoded, h, x.at(), x.after());
+            out.extend(decoded.trim_ascii().iter().filter(|&&b| b != b'{' && b != b'}'));
             j += 1;
             continue;
         }

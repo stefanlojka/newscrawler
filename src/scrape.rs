@@ -221,7 +221,29 @@ pub fn refresh_target(page: &str, base: &str) -> Option<String> {
     let mut rest = page;
     while let Some(at) = rest.find('<') {
         rest = &rest[at..];
-        if !rest.as_bytes().get(1..5).is_some_and(|n| n.eq_ignore_ascii_case(b"meta")) {
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        let b = rest.as_bytes();
+        // Skip raw-text containers where `<meta>` is not an active HTML element.
+        let mut skipped = false;
+        for raw in ["script", "style", "noscript", "textarea"] {
+            let end_name = 1 + raw.len();
+            if b.get(1..end_name).is_some_and(|n| n.eq_ignore_ascii_case(raw.as_bytes())) && b.get(end_name).is_none_or(|c| !c.is_ascii_alphanumeric()) {
+                let close = format!("</{raw}");
+                let low = rest.to_ascii_lowercase();
+                let pos = low.find(&close)?;
+                rest = &rest[pos + close.len()..];
+                skipped = true;
+                break;
+            }
+        }
+        if skipped {
+            continue;
+        }
+        if !b.get(1..5).is_some_and(|n| n.eq_ignore_ascii_case(b"meta")) || b.get(5).is_some_and(|c| c.is_ascii_alphanumeric()) {
             rest = &rest[1..];
             continue;
         }
@@ -233,9 +255,11 @@ pub fn refresh_target(page: &str, base: &str) -> Option<String> {
         }
         let value = decode_entities(attr_in(tag, &low, "content"));
         let wait: f64 = value.split([';', ',']).next()?.trim().parse().ok()?;
-        let at = value.to_ascii_lowercase().find("url=")?;
-        let to = value[at + 4..].trim().trim_matches(['"', '\'']).trim();
-        if wait > 5.0 || wait.is_nan() || to.is_empty() {
+        let low_val = value.to_ascii_lowercase();
+        let url_pos = low_val.find("url")?;
+        let after_url = value[url_pos + 3..].trim_start();
+        let to = after_url.strip_prefix('=')?.trim().trim_matches(['"', '\'']).trim();
+        if !(0.0..=5.0).contains(&wait) || to.is_empty() {
             return None;
         }
         return resolve(base, to).filter(|next| api::is_web(next) && next.as_str() != base).map(Into::into);

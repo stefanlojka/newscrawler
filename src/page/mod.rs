@@ -117,6 +117,21 @@ fn find_byte3(h: &[u8], i: usize, e: usize, a: u8, b: u8, c: u8) -> usize {
     memchr::memchr3(a, b, c, &h[i..e]).map_or(e, |x| i + x)
 }
 
+/// Case-insensitive ASCII substring search for a lowercase `needle` inside `h`.
+fn has_ci(h: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 || h.len() < n {
+        return n == 0;
+    }
+    let first = needle[0];
+    for i in 0..=h.len() - n {
+        if (h[i] | 32) == first && h[i..i + n].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Where `w` is first in `h[i..e]`, or `e`.
 fn find(h: &[u8], i: usize, e: usize, w: &str) -> usize {
     if i >= e {
@@ -259,8 +274,10 @@ fn push_numbered(out: &mut Vec<u8>, h: &[u8], i: usize, e: usize) -> usize {
     if (128..160).contains(&v) {
         v = C1[v as usize - 128];
     }
-    if v != 0x200b {
-        push_char(out, char::from_u32(v).unwrap_or('\u{fffd}'));
+    match v {
+        0xa0 | 0x2000..=0x200a => out.push(b' '),
+        0xad | 0x200b..=0x200d => {}
+        _ => push_char(out, char::from_u32(v).unwrap_or('\u{fffd}')),
     }
     if j < e && h[j] == b';' { j + 1 } else { j }
 }
@@ -448,7 +465,7 @@ fn write_main(h: &[u8], t: &Tree, site: &Site, main_only: bool, picks: &Picks) -
     let place = Place { main_only, class_rules: true, in_main: 0, peek: h.len() + 100_000 };
     let w = write_page(h, t, site, place, picks);
     let kept = w.out.len();
-    if !picks.include.is_empty() || w.dropped + kept < 2000 || kept * 100 >= (w.dropped + kept) * 35 {
+    if !picks.include.is_empty() || w.dropped.saturating_add(kept) < 2000 || (kept as u64) * 100 >= (w.dropped as u64 + kept as u64) * 35 {
         return w;
     }
     let again = write_page(h, t, site, Place { class_rules: false, ..place }, picks);

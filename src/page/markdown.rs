@@ -928,8 +928,10 @@ impl Writer {
             self.ready(0);
             self.out.extend_from_slice(fence.as_bytes());
             let mut language = code_language(h, t, i);
-            if language.is_empty() && self.label > 0 && t.nodes[self.label].end() == self.label + 2 {
-                language = clean_language(&h[t.nodes[self.label].after()..t.nodes[self.label + 1].after()]);
+            if language.is_empty() && self.label > 0 && t.nodes[self.label].end() == self.label + 2 && t.nodes[self.label + 1].tag == 0 {
+                let mut decoded = Vec::new();
+                push_text(&mut decoded, h, t.nodes[self.label + 1].at(), t.nodes[self.label + 1].after());
+                language = clean_language(&decoded);
             }
             self.out.extend_from_slice(language.as_bytes());
             for line in body.split(|&b| b == b'\n') {
@@ -1143,7 +1145,7 @@ impl Writer {
         self.line_end = 0;
         let (s, next) = (t.nodes[i].after(), t.nodes[i].end());
         let e = t.nodes.get(next).map_or(h.len(), |x| x.at().max(s));
-        self.hides = find(h, s, e, "none") < e || find(h, s, e, "hidden") < e;
+        self.hides = has_ci(&h[s..e], b"none") || has_ci(&h[s..e], b"hidden");
         self.only = only_code(h, t, i);
         self.ends(next, Ending::Pre { node: i });
         i + 1
@@ -1406,7 +1408,11 @@ pub(super) fn write_page(h: &[u8], t: &Tree, site: &Site, place: Place, picks: &
         let chosen = picks.is_chosen(i);
         if !picks.include.is_empty() && i >= inside {
             if !chosen {
-                if x.tag == K_MAIN || x.tag == K_ARTICLE {
+                if x.tag == K_TEMPLATE || x.tag == K_HEAD || x.is(W_RAW) {
+                    i = x.end();
+                    continue;
+                }
+                if x.tag == K_MAIN || x.tag == K_ARTICLE || (x.has_attrs() && node_attr(h, x, K_ROLE).of(h) == b"main") {
                     c.place.in_main += 1;
                     c.ends(x.end(), Ending::Main);
                 }

@@ -362,8 +362,9 @@ impl Writer {
             self.closed.clear();
             self.ours_before = self.ours;
         }
+        let before = self.out.len();
         put_before(&mut self.out, at, sign);
-        self.ours = at + sign.len();
+        self.ours = at + (self.out.len() - before);
         if !whole {
             return;
         }
@@ -623,9 +624,12 @@ impl Writer {
                 t.push(b'\\');
             }
         }
+        let before_words = self.out.len();
         self.words(&t, at);
-        if open > 0 {
-            self.angle_at = self.out.len() - open;
+        if open > 0
+            && let Some(rel) = self.out[before_words..].iter().rposition(|&b| b == b'<')
+        {
+            self.angle_at = before_words + rel;
             self.angle_end = self.out.len();
         }
     }

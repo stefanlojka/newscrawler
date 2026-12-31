@@ -40,17 +40,26 @@ impl Reader {
         robots_allowed(cell.get_or_init(|| fetch).await, &robots_target(url))
     }
 
-    /// The text of an article, or `None` when there is none to get.
+    /// The text of an article, or `None` when there is none to get. Re-checks `robots.txt` on every
+    /// redirect hop so shortlinks/redirectors cannot bypass a destination site's rules.
     async fn text(&self, tools: &Tools, url: &str) -> Option<Read> {
-        if !self.may(tools, url).await {
-            return None;
-        }
         let spec = Arc::new(ScrapeSpec { timeout_ms: TIMEOUT_MS, ..ScrapeSpec::default() });
-        let l = scrape_local(tools, url, &spec, Way { follow: true, want_links: false, named: false }).await;
-        let Scraped::Page(p) = l.got else { return None };
-        let at = published(&serde_json::from_str(&p.metadata.object()).unwrap_or_default());
-        let text = p.markdown.filter(|_| !p.blocked && p.status < 400)?;
-        (text.trim().len() >= TEXT_MIN).then(|| Read { text: cut(text.trim(), TEXT_MAX), at })
+        let mut at = url.to_owned();
+        for _ in 0..=crate::fetch::HOPS_MAX {
+            if !self.may(tools, &at).await {
+                return None;
+            }
+            let l = scrape_local(tools, &at, &spec, Way { follow: false, want_links: false, named: false }).await;
+            if let Some(next) = l.moved {
+                at = next;
+                continue;
+            }
+            let Scraped::Page(p) = l.got else { return None };
+            let at = published(&serde_json::from_str(&p.metadata.object()).unwrap_or_default());
+            let text = p.markdown.filter(|_| !p.blocked && p.status < 400)?;
+            return (text.trim().len() >= TEXT_MIN).then(|| Read { text: cut(text.trim(), TEXT_MAX), at });
+        }
+        None
     }
 
     /// What `articles` say, in their order.

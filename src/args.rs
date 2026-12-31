@@ -126,12 +126,15 @@ impl Args {
     pub fn parse(argv: &[String]) -> Args {
         let mut a = Args::default();
         let mut rest = argv.iter();
+        let mut literal = false;
         while let Some(x) = rest.next() {
-            if x == "--help" || x == "-h" {
+            if !literal && x == "--" {
+                literal = true;
+            } else if !literal && (x == "--help" || x == "-h") {
                 a.help = true;
-            } else if (x == "--version" || x == "-V") && a.cmd.is_empty() {
+            } else if !literal && (x == "--version" || x == "-V") && a.cmd.is_empty() {
                 a.cmd = "version".into();
-            } else if !x.starts_with('-') || x == "-" {
+            } else if literal || !x.starts_with('-') || x == "-" {
                 if a.cmd.is_empty() { a.cmd.clone_from(x) } else { a.targets.push(x.clone()) }
             } else if a.plain(x) {
                 a.flags.push(long_name(x));

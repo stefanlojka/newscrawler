@@ -116,3 +116,28 @@ fn a_web_page_is_refused_also_when_its_request_says_no_origin() {
     assert_eq!(verdict(&open, ["evil.example", "", "", ""]), 403);
     assert_eq!(verdict(&Gate { hosts: strings(&["10.0.0.5"]), ..Gate::default() }, ["10.0.0.5:3002", "", "", ""]), 200);
 }
+
+#[test]
+fn authority_injection_and_malformed_ports_are_refused() {
+    let open = Gate::default();
+    for h in [
+        "localhost:80@evil.com",
+        "[::1]:80@evil.com",
+        "localhost:abc",
+        "localhost:99999",
+        "localhost:80/path",
+        "localhost:80?x=1",
+        "localhost:80#frag",
+        "127.0.0.1:80@evil.com",
+        "[::1]extra",
+        "localhost:",
+    ] {
+        assert_eq!(verdict(&open, [h, "", "", ""]), 403, "{h}");
+    }
+    for o in ["http://localhost:80@evil.com", "https://[::1]:80@evil.com", "http://localhost:80/foo", "localhost", "ftp://localhost"] {
+        assert_eq!(verdict(&open, ["localhost", o, "", ""]), 403, "{o}");
+    }
+    assert!(is_json_type("application/json"));
+    assert!(is_json_type("application/json; charset=utf-8"));
+    assert!(!is_json_type("application/jsonx"));
+}

@@ -63,6 +63,8 @@ pub async fn of_topic(tools: &Tools, w: &Wish, sources: &[Source], span: &Span, 
         return Err(format!("Found no news with the words '{topic}' from {label}.{lacking} With an LLM, more is found: see --llm."));
     }
     let found = all.len();
+    // Keep the newest `limit` articles before ordering them oldest-first for the report.
+    all.sort_by_key(|a| Reverse(a.at));
     all.truncate(w.limit.unwrap_or(PER_TOPIC).clamp(1, 1000) as usize);
     all.sort_by_key(|a| a.at);
     let shown = if all.len() < found { format!(" {} of them are shown.", all.len()) } else { String::new() };

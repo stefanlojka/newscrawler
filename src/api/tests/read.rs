@@ -172,3 +172,65 @@ fn same_page_links_is_read_by_a_host_that_has_it_and_named_by_one_that_does_not(
         assert_eq!(wrong.error, "'samePageLinks' must be true or false.");
     }
 }
+
+#[test]
+fn batch_invalid_urls_redacts_logins_when_ignored_by_default() {
+    let r = Request {
+        method: "POST".into(),
+        path: "/v2/batch/scrape".into(),
+        body: "{\"urls\":[\"https://user:secret@e.com/\",\"https://e.com/ok\"]}".into(),
+        host: "localhost:3002".into(),
+        ..Request::default()
+    };
+    let Call::Job(JobCall::Start { target, invalid, .. }) = read(&config(), &r) else { panic!("expected batch job") };
+    assert_eq!(target, "https://e.com/ok");
+    assert_eq!(invalid, ["https://e.com/"]);
+    assert!(!invalid[0].contains("secret"));
+}
+
+#[test]
+fn routing_methods_supported_option_types_and_endpoint_specific_options() {
+    // Non-GET /errors returns 405 instead of forwarding; DELETE /v2/crawl/active returns 405; POST /health returns 405.
+    assert!(ask("POST", "/v2/crawl/abc/errors", "").starts_with("405 "));
+    assert!(ask("DELETE", "/v2/crawl/active", "").starts_with("405 "));
+    assert!(ask("POST", "/health", "").starts_with("405 "));
+    // Supported options must not have type errors swallowed by harmless().
+    assert!(read_spec("{\"headers\":false}", &["headers"]).is_err());
+    assert!(read_spec("{\"headers\":[]}", &["headers"]).is_err());
+    assert!(read_spec("{\"includeTags\":false}", &["includeTags"]).is_err());
+    assert!(read_spec("{\"includeTags\":{}}", &["includeTags"]).is_err());
+    assert!(read_spec("{\"excludeTags\":false}", &["excludeTags"]).is_err());
+    // Valid empty defaults still work cleanly.
+    assert!(read_spec("{\"headers\":{},\"includeTags\":[]}", &["headers", "includeTags"]).unwrap().warnings.is_empty());
+    // proxy and timeoutBehavior value domains are not conflated.
+    assert_eq!(spec_of("{\"proxy\":\"fail\"}").warnings.len(), 1);
+    assert_eq!(spec_of("{\"timeoutBehavior\":\"auto\"}").warnings.len(), 1);
+    // Crawl warns on map-only options; map warns on crawl-only options.
+    let Call::Job(JobCall::Start { warnings, target, .. }) = read(
+        &config(),
+        &Request {
+            method: "POST".into(),
+            path: "/v2/crawl".into(),
+            body: "{\"url\":\" example.com \",\"includeSubdomains\":true}".into(),
+            host: "localhost".into(),
+            ..Request::default()
+        },
+    ) else {
+        panic!("expected crawl");
+    };
+    assert_eq!(target, "https://example.com/");
+    assert!(warnings.iter().any(|w| w.contains("includeSubdomains")));
+    let Call::Map { warnings: map_w, .. } = read(
+        &config(),
+        &Request {
+            method: "POST".into(),
+            path: "/v2/map".into(),
+            body: "{\"url\":\"example.com\",\"allowSubdomains\":true}".into(),
+            host: "localhost".into(),
+            ..Request::default()
+        },
+    ) else {
+        panic!("expected map");
+    };
+    assert!(map_w.iter().any(|w| w.contains("allowSubdomains")));
+}

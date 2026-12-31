@@ -55,7 +55,7 @@ impl Search {
         Some(parts.join(" "))
     }
 
-    /// Whether a text has one of the words of each group.
+    /// Whether a text has one of the words of each non-empty group.
     pub fn matches(&self, text: &str) -> bool {
         let text = text.to_lowercase();
         // At the start of a word: "tax" is in "taxes" and not in "syntax".
@@ -63,7 +63,8 @@ impl Search {
             let w = w.trim().to_lowercase();
             !w.is_empty() && text.match_indices(&w).any(|(at, _)| !text[..at].ends_with(char::is_alphanumeric))
         };
-        !self.groups.is_empty() && self.groups.iter().all(|g| g.iter().any(has))
+        let active: Vec<&Vec<String>> = self.groups.iter().filter(|g| !g.is_empty()).collect();
+        !active.is_empty() && active.iter().all(|g| g.iter().any(has))
     }
 }
 
@@ -77,22 +78,61 @@ fn seen_at(text: &str) -> Option<Timestamp> {
     Some(t.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp())
 }
 
+/// Sanitizes stray control characters and invalid JSON backslash escapes while preserving valid
+/// JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+fn clean_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            out.push(' ');
+        } else if c == '\\' {
+            match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {
+                    out.push('\\');
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                }
+                Some('u') => {
+                    let mut look = chars.clone();
+                    look.next();
+                    let hex_ok = (0..4).all(|_| look.next().is_some_and(|h| h.is_ascii_hexdigit()));
+                    if hex_ok {
+                        out.push('\\');
+                        out.push(chars.next().unwrap());
+                        for _ in 0..4 {
+                            if let Some(h) = chars.next() {
+                                out.push(h);
+                            }
+                        }
+                    } else {
+                        out.push(' ');
+                    }
+                }
+                _ => out.push(' '),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The articles in an answer; when it has none to give, what the service says.
 pub fn read_answer(text: &str) -> Result<Vec<Article>, String> {
     if text.trim().is_empty() {
         return Ok(vec![]);
     }
     // Titles are sometimes in it with a stray backslash or control character.
-    let v: Value = serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&text.replace(|c: char| c.is_control() || c == '\\', " ")))
-        .map_err(|_| plain(text, 200))?;
+    let v: Value = serde_json::from_str(text).or_else(|_| serde_json::from_str(&clean_json(text))).map_err(|_| plain(text, 200))?;
     let articles = v["articles"].as_array().map(Vec::as_slice).unwrap_or_default();
     let of = |a: &Value| {
         let text = |k: &str| a[k].as_str().unwrap_or_default().to_owned();
         let title = plain(&text("title"), 300);
         // The service puts spaces around punctuation.
         let title = title.replace(" : ", ": ").replace(" , ", ", ").replace(" ?", "?").replace(" !", "!");
-        Some(Article { url: clean_url(&text("url"))?, title, source: text("domain"), at: seen_at(&text("seendate")), ..Article::default() })
+        Some(Article { url: clean_url(&text("url"))?, title, source: plain(&text("domain"), 80), at: seen_at(&text("seendate")), ..Article::default() })
     };
     Ok(articles.iter().filter_map(of).filter(|a| !a.title.is_empty()).collect())
 }
@@ -154,9 +194,18 @@ impl<'a> Archive<'a> {
     /// Looks for each of `searches` in each part of `span`, one after the other. A service that is busy
     /// is asked once more, after a longer pause, and then left alone.
     async fn find_all(&self, searches: &[Search], span: &Span, found: &mut Found) {
+        let mut asked = false;
         for query in searches.iter().filter_map(Search::query) {
             for part in span.parts() {
-                let Some(url) = self.address(&query, &part) else { return };
+                let Some(url) = self.address(&query, &part) else {
+                    eprintln!("warning: NEWSCRAWLER_NEWS_API is not a valid URL, so the news archive was skipped");
+                    found.partly = true;
+                    return;
+                };
+                if asked {
+                    sleep(self.pace).await;
+                }
+                asked = true;
                 let mut answer = self.ask(&url).await;
                 if matches!(answer, Err(No::Busy(_))) {
                     sleep(self.pace * 3).await;
@@ -175,7 +224,6 @@ impl<'a> Archive<'a> {
                         return;
                     }
                 }
-                sleep(self.pace).await;
             }
         }
     }

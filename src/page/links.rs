@@ -243,7 +243,7 @@ pub(super) fn links_of(h: &[u8], t: &Tree, site: &Site, links: LinkUse) -> Vec<S
             continue;
         }
         let href = node_attr(h, x, if x.tag == K_A { K_HREF } else { K_SRC });
-        if listed && href.of(h).first() == Some(&b'#') {
+        if listed && href.of(h).trim_ascii_start().first() == Some(&b'#') {
             continue;
         }
         let mut u = Vec::new();

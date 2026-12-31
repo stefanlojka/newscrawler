@@ -133,7 +133,14 @@ fn start_name(exe: &Path, env: Env) -> String {
 /// Adds the server to one tool. `in_shell` has the server's variables that are set in this shell.
 /// Gives back what to say about it; an error when it could not.
 fn add_to(t: &App, server: &Entry, in_shell: &[&str], dry_run: bool) -> Result<String, String> {
-    let is_new = !t.config.exists();
+    let link_meta = fs::symlink_metadata(&t.config);
+    let is_new = match &link_meta {
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Ok(m) if m.file_type().is_symlink() && !t.config.exists() => {
+            return Err(format!("{} is a broken symbolic link, so it was left alone", t.config.display()));
+        }
+        _ => false,
+    };
     let path = if is_new { t.config.clone() } else { fs::canonicalize(&t.config).unwrap_or_else(|_| t.config.clone()) };
     let at = path.display();
     let old = if is_new { vec![] } else { fs::read(&path).map_err(|e| format!("cannot read {at}: {}", why(&e)))? };
@@ -142,7 +149,7 @@ fn add_to(t: &App, server: &Entry, in_shell: &[&str], dry_run: bool) -> Result<S
     if t.shell == Shell::Named {
         want.pass = VARIABLES.map(Into::into).to_vec();
     }
-    let edit = if path.extension().is_some_and(|e| e == "toml") { edit_toml } else { edit_json };
+    let edit = if t.config.extension().is_some_and(|e| e == "toml") { edit_toml } else { edit_json };
     let edited = edit(&old, "firecrawl", &want).map_err(|why| format!("{at} was left alone: {why}"))?;
     let mut notes = String::new();
     if edited.off {
@@ -213,10 +220,9 @@ fn replace_file(path: &Path, old: &str, text: &str, is_new: bool) -> At<Option<P
         }
         kept = Some(copy);
     }
-    let staged = beside(path, ".newscrawler-new");
-    let _ = fs::remove_file(&staged);
+    let staged = beside(path, &format!(".newscrawler-{:016x}.new", u64::from_ne_bytes(crate::login::random())));
     let put = write_new(&staged, text, mode).map_err(at(&staged)).and_then(|()| {
-        let same = if is_new { !path.exists() } else { fs::read(path).is_ok_and(|b| b == old.as_bytes()) };
+        let same = if is_new { fs::symlink_metadata(path).is_err() } else { fs::read(path).is_ok_and(|b| b == old.as_bytes()) };
         if !same {
             return Err((path.into(), ErrorKind::AlreadyExists.into()));
         }

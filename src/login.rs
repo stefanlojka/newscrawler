@@ -139,8 +139,12 @@ const POLL: Duration = Duration::from_secs(2);
 const LOGIN_MINUTES: u64 = 10;
 
 pub async fn open_browser(url: &str) -> bool {
+    // Only launch http(s)/file URLs so malformed fallback paths starting with '-' cannot inject flags.
+    if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("file://") {
+        return false;
+    }
     let (program, args): (_, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[url])
+        ("open", &["--", url])
     } else if cfg!(windows) {
         ("rundll32", &["url.dll,FileProtocolHandler", url])
     } else {

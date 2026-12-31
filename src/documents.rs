@@ -142,7 +142,7 @@ fn mended(body: &[u8]) -> Option<Vec<u8>> {
     // Of an object that is there twice, the last one counts.
     let mut objects = BTreeMap::new();
     let mut root = None;
-    let starts: Vec<_> = OBJECT.captures_iter(body).filter_map(|c| Some((number(c.get(1))?, number(c.get(2))?, c.get(0)?.range()))).collect();
+    let starts: Vec<_> = OBJECT.captures_iter(body).take(500_000).filter_map(|c| Some((number(c.get(1))?, number(c.get(2))?, c.get(0)?.range()))).collect();
     for (i, (n, generation, at)) in starts.iter().enumerate() {
         let end = starts.get(i + 1).map_or(body.len(), |(_, _, next)| next.start);
         let head = &body[at.end..end.min(at.end + 4096)];

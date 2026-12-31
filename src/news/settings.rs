@@ -124,7 +124,7 @@ pub fn load(on: Option<bool>, given: Option<&str>) -> Result<Llm, String> {
 pub fn own_site() -> Result<Option<PathBuf>, String> {
     let site = own()?.site;
     let home = || env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    let path = match site.strip_prefix("~/") {
+    let path = match site.strip_prefix("~/").or_else(|| if cfg!(windows) { site.strip_prefix("~\\") } else { None }) {
         Some(rest) => home().map_or_else(|| PathBuf::from(&site), |h| h.join(rest)),
         None => PathBuf::from(&site),
     };
@@ -132,5 +132,11 @@ pub fn own_site() -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     // A relative one would be another folder wherever the program is started.
-    if path.is_absolute() { Ok(Some(path)) } else { Err(format!("config.toml: the folder '{site}' has to begin with / or ~/")) }
+    if path.is_absolute() {
+        Ok(Some(path))
+    } else if cfg!(windows) {
+        Err(format!("config.toml: the folder '{site}' must be an absolute path or begin with ~/"))
+    } else {
+        Err(format!("config.toml: the folder '{site}' has to begin with / or ~/"))
+    }
 }

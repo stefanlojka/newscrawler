@@ -1,6 +1,6 @@
 //! `newscrawler serve`: the Firecrawl v2 API, for SDKs and tools that speak it.
 
-use crate::api::{self, Call, Caller, Config, Fault, Gate, Jobs, Reply, Request, Step, Support, Task, fault_reply};
+use crate::api::{self, Call, Caller, Config, Fault, Gate, Jobs, Landed, Reply, Request, Step, Support, Task, fault_reply};
 use crate::cloud::{Cloud, CloudCall, no_passage, refuses, visible_only, with_sign_in};
 use crate::crawl::{run_map, run_task};
 use crate::fetch::{VERSION, plain_body};
@@ -18,7 +18,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -56,17 +56,51 @@ pub struct Desk {
     jobs: Mutex<Jobs>,
     calls: Semaphore,
     errands: Semaphore,
+    epoch_ms: u64,
+    started: Instant,
 }
 
 fn failed(code: &str, error: impl Into<String>) -> Reply {
     fault_reply(&Fault::new(code, error))
 }
 
+/// Ensures that if a spawned errand panics, the job does not hang forever with an in-flight task.
+struct ErrandGuard {
+    desk: Arc<Desk>,
+    id: String,
+    task: Option<Task>,
+}
+
+impl Drop for ErrandGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            let now = self.desk.now_ms();
+            self.desk.jobs().landed(&self.id, &task, Landed::Failed(Fault::new("INTERNAL_ERROR", "Task aborted unexpectedly.")), String::new(), now);
+            self.desk.pump(&self.id);
+        }
+    }
+}
+
 impl Desk {
     pub fn new(tools: Tools, cloud: Arc<Cloud>, gate: Gate) -> Arc<Desk> {
         let config = api_config();
         let jobs = Mutex::new(Jobs::new(config.clone()));
-        Arc::new(Desk { config, gate, tools, cloud, jobs, calls: Semaphore::new(SERVE_WORKERS), errands: Semaphore::new(SERVE_WORKERS) })
+        Arc::new(Desk {
+            config,
+            gate,
+            tools,
+            cloud,
+            jobs,
+            calls: Semaphore::new(SERVE_WORKERS),
+            errands: Semaphore::new(SERVE_WORKERS),
+            epoch_ms: wall_ms(),
+            started: Instant::now(),
+        })
+    }
+
+    /// Monotonic wall-clock milliseconds so timestamps stay RFC 3339 while rate limits cannot stall on NTP steps.
+    fn now_ms(&self) -> u64 {
+        self.epoch_ms.saturating_add(self.started.elapsed().as_millis() as u64)
     }
 
     fn jobs(&self) -> MutexGuard<'_, Jobs> {
@@ -76,7 +110,7 @@ impl Desk {
     /// Starts what job `id` wants done, and comes back to it when its crawl delay or a pause is over.
     fn pump(self: &Arc<Self>, id: &str) {
         loop {
-            let step = self.jobs().next(id, wall_ms());
+            let step = self.jobs().next(id, self.now_ms());
             match step {
                 Step::Fetch(task) => _ = tokio::spawn(self.clone().errand(id.to_owned(), task)),
                 Step::Wait { ms } => {
@@ -95,12 +129,17 @@ impl Desk {
     /// One task of a crawl or batch.
     fn errand(self: Arc<Self>, id: String, task: Task) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
+            let mut guard = ErrandGuard { desk: self.clone(), id: id.clone(), task: Some(task.clone()) };
             let _place = self.errands.acquire().await;
-            let Some(spec) = self.jobs().page_spec(&id).map(Arc::new) else { return };
+            let Some(spec) = self.jobs().page_spec(&id).map(Arc::new) else {
+                guard.task = None;
+                return;
+            };
             let b = run_task(&self.tools, &task, &spec, false).await;
-            if b.pause_ms == 0 || !self.jobs().put_off(&id, &task, b.pause_ms, wall_ms()) {
+            guard.task = None;
+            if b.pause_ms == 0 || !self.jobs().put_off(&id, &task, b.pause_ms, self.now_ms()) {
                 let json = b.page.map(|l| document_json(&task.url, &spec, &l.got)).unwrap_or_default();
-                self.jobs().landed(&id, &task, b.landed, json, wall_ms());
+                self.jobs().landed(&id, &task, b.landed, json, self.now_ms());
             }
             self.pump(&id);
         })
@@ -126,7 +165,7 @@ impl Desk {
                 api::map_reply(&links, &warnings)
             }
             Call::Job(call) => {
-                let (reply, started) = self.jobs().handle(call, wall_ms());
+                let (reply, started) = self.jobs().handle(call, self.now_ms());
                 if let Some(id) = started {
                     self.pump(&id);
                 }
@@ -203,7 +242,11 @@ impl Desk {
             }
             _ => return failed("BAD_REQUEST", "The request did not come whole.").into(),
         };
-        r.body = String::from_utf8_lossy(&body).into_owned();
+        let trimmed = if r.path.len() > 1 { r.path.strip_suffix('/').unwrap_or(&r.path) } else { &r.path };
+        let needs_text_body = method == Method::POST && matches!(trimmed, "/v2/scrape" | "/v1/scrape" | "/v2/map" | "/v2/crawl" | "/v2/batch/scrape");
+        if needs_text_body {
+            r.body = String::from_utf8_lossy(&body).into_owned();
+        }
         match read_call(&self.config, &r) {
             Call::Forward => self.pass_on(method, &r, &h, body).await,
             call => self.run(call, &r.path).await.into(),
@@ -297,8 +340,9 @@ async fn serve_api(o: ServeConfig, tools: Tools, cloud: Arc<Cloud>) -> Result<()
         gate.hosts.push(if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() });
     }
     let listener = listen(at).await?;
+    let bound = listener.local_addr().unwrap_or(at);
     let desk = Desk::new(tools, cloud, gate);
-    eprintln!("newscrawler {VERSION} serving the Firecrawl v2 API on http://{at}");
+    eprintln!("newscrawler {VERSION} serving the Firecrawl v2 API on http://{bound}");
     if ip.is_unspecified() && unnamed {
         eprintln!("Callers on other machines are refused until you name this one, as in --allowed-host my-server.local or --allowed-host 192.0.2.10.");
     }

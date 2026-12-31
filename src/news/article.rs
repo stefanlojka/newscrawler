@@ -22,7 +22,7 @@ pub struct Article {
     pub at: Option<Timestamp>,
 }
 
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^<>]*>").expect("a valid pattern"));
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[a-zA-Z/!?][^<>]*>").expect("a valid pattern"));
 
 /// At most `max` bytes of `s`, with "..." where something is missing.
 pub fn cut(s: &str, max: usize) -> String {
@@ -59,9 +59,20 @@ pub fn each_article_once(all: Vec<Article>) -> Vec<Article> {
     let key = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     all.into_iter()
         .filter(|a| {
+            let url_key = api::canonical(&a.url);
+            if seen.contains(&url_key) {
+                return false;
+            }
             let title = key(&a.title);
             // Short titles, such as "Live", say too little.
-            seen.insert(api::canonical(&a.url)) & (title.len() < 20 || seen.insert(title))
+            if title.chars().count() >= 20 && seen.contains(&title) {
+                return false;
+            }
+            seen.insert(url_key);
+            if title.chars().count() >= 20 {
+                seen.insert(title);
+            }
+            true
         })
         .collect()
 }

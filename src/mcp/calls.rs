@@ -182,14 +182,15 @@ impl<H: Host> Session<H> {
         if id.is_empty() {
             return Ok(Answer::shown(started, output_of(tool), false));
         }
+        let path = format!("/v2/crawl/{}", utf8_percent_encode(&id, COMPONENT));
         let (mut wait, mut last) = (50, 0);
         loop {
-            let v = answered(tool, &self.host.call(get(format!("/v2/crawl/{id}"), "limit=1".into())).await)?;
+            let v = answered(tool, &self.host.call(get(path.clone(), "limit=1".into())).await)?;
             if text_at(&v, "status") != "scraping" {
                 break;
             }
             if caller.gone() {
-                self.host.call(Request { method: "DELETE".into(), path: format!("/v2/crawl/{id}"), ..Request::default() }).await;
+                self.host.call(Request { method: "DELETE".into(), path: path.clone(), ..Request::default() }).await;
                 return Err(Answer::told("The crawl was cancelled."));
             }
             let (done, total) = (count_at(&v, "completed"), count_at(&v, "total"));
@@ -197,7 +198,13 @@ impl<H: Host> Session<H> {
                 last = done;
                 caller.progress(done, total, format!("{done} of {total} pages")).await;
             }
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            tokio::select! {
+                _ = caller.cancelled() => {
+                    self.host.call(Request { method: "DELETE".into(), path: path.clone(), ..Request::default() }).await;
+                    return Err(Answer::told("The crawl was cancelled."));
+                }
+                () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            }
             wait = (wait + wait / 4).min(1000);
         }
         self.crawl_answer(tool, &id, 0, text_at(&started, "warning")).await
@@ -253,9 +260,12 @@ impl<H: Host> Session<H> {
         let options = json!(body).to_string();
         let key = format!("parse {kind} {path} {options}");
         let mut v = self.whole(&key, offset, async { answered("firecrawl_parse", &self.host.parse(path, kind, &options).await) }).await?;
-        self.keep_if_cut(key, &v);
+        let parse_room = self.room.saturating_sub(self.room / 20);
+        if parse_room > 0 && pretty(&v).len() > parse_room {
+            self.shelf().keep(key, v.clone());
+        }
         if let Some(d) = v.get_mut("data") {
-            *d = fit_page(d.take(), offset, self.room - self.room / 20, &again);
+            *d = fit_page(d.take(), offset, parse_room, &again);
         }
         Ok(Answer::shown(v, output_of("firecrawl_parse"), false))
     }

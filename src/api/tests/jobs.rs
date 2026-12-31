@@ -152,4 +152,17 @@ fn errors_and_what_robots_txt_forbade() {
     assert!(errors.contains(&format!(
         "\"errors\":[{{\"id\":\"{b}-0\",\"url\":\"https://e.com/0\",\"code\":\"FETCH_FAILED\",\"error\":\"no\",\"timestamp\":\"1970-01-01T"
     )));
+    // Cross-endpoint errors and cancel must return 404.
+    assert_eq!(get(&mut j, &format!("/v2/crawl/{b}/errors"), 0).status, 404);
+    assert_eq!(call(&mut j, "DELETE", &format!("/v2/crawl/{b}"), "", "", 0).0.status, 404);
+}
+
+#[test]
+fn failed_job_from_memory_limit_refreshes_expiry_timestamp() {
+    let mut j = jobs();
+    let doc = format!("{{\"markdown\":\"{}\"}}", "x".repeat(80));
+    let id = start(&mut j, 9);
+    // Land at t = 900 (near ttl = 1000); failure must refresh touched_ms to 900, not leave it at 0.
+    finish(&mut j, &id, &doc, 900);
+    assert_eq!(get(&mut j, &format!("/v2/batch/scrape/{id}"), 1500).status, 200);
 }

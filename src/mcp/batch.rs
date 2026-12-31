@@ -63,6 +63,7 @@ impl Op {
     }
 }
 
+#[derive(Clone)]
 pub struct Batch {
     pub id: String,
     pub label: Value,
@@ -79,6 +80,13 @@ pub struct Batch {
     /// What was exported.
     exports: Vec<Value>,
     bytes: usize,
+}
+
+/// Why `Batches::create_with_ops` could not create a batch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreateError {
+    TooManyBatches,
+    TooManyOps,
 }
 
 /// A scrape to run now.
@@ -179,6 +187,18 @@ impl Batches {
         fits
     }
 
+    /// Atomically creates a batch and adds its initial operations under a single lock, avoiding
+    /// any eviction race between `create` and `add`.
+    pub fn create_with_ops(&mut self, id: &str, label: Value, ops: Vec<Op>, limit: usize, now: u64) -> Result<usize, CreateError> {
+        if ops.len() > OPS_MOST {
+            return Err(CreateError::TooManyOps);
+        }
+        if !self.create(id, label, now) {
+            return Err(CreateError::TooManyBatches);
+        }
+        self.add(id, ops, limit, now).ok_or(CreateError::TooManyOps)
+    }
+
     /// Adds operations. `limit` 0 leaves the batch's as it is. Gives back the place of the first;
     /// nothing when the batch is gone or would have too many.
     pub fn add(&mut self, id: &str, ops: Vec<Op>, limit: usize, now: u64) -> Option<usize> {
@@ -218,17 +238,49 @@ impl Batches {
         }
     }
 
-    /// Cancels what has not started, from operation `from` on. Gives back how many operations that were.
-    pub fn cancel(&mut self, id: &str, from: usize, now: u64) -> usize {
+    /// Cancels queued operations in `from..to` (or `from..` when `to` is `None`).
+    /// When cancelling a subrange, any still-queued duplicate outside that range whose `source`
+    /// was cancelled is promoted to a primary op so it does not hang forever.
+    pub fn cancel(&mut self, id: &str, from: usize, to: Option<usize>, now: u64) -> usize {
         let Some(b) = self.find_mut(id) else { return 0 };
         b.updated = now;
-        let queued = b.ops[from..].iter_mut().filter(|o| o.state == State::Queued);
-        queued.map(|o| (o.state, o.ended) = (State::Cancelled, now)).count()
+        let end = to.unwrap_or(b.ops.len()).min(b.ops.len());
+        let start = from.min(end);
+        let mut cancelled = 0;
+        let mut cancelled_sources = Vec::new();
+        for (k, op) in b.ops.iter_mut().enumerate().take(end).skip(start) {
+            if op.state == State::Queued {
+                (op.state, op.ended) = (State::Cancelled, now);
+                cancelled += 1;
+                if op.source.is_none() {
+                    cancelled_sources.push(k);
+                }
+            }
+        }
+        // Promote the earliest still-queued dependent outside the cancelled slice.
+        for src in cancelled_sources {
+            if let Some(promoted) = (0..b.ops.len()).find(|&m| b.ops[m].state == State::Queued && b.ops[m].source == Some(src)) {
+                b.ops[promoted].source = None;
+                let key = b.ops[promoted].key.clone();
+                b.places.insert(key, promoted);
+                for m in (promoted + 1)..b.ops.len() {
+                    if b.ops[m].source == Some(src) {
+                        b.ops[m].source = Some(promoted);
+                    }
+                }
+                b.next = b.next.min(promoted);
+            }
+        }
+        cancelled
     }
 
-    /// How many operations from place `from` on are still to end.
-    pub fn left(&self, id: &str, from: usize) -> usize {
-        self.find(id).map_or(0, |b| b.ops[from..].iter().filter(|o| !o.state.ended()).count())
+    /// How many operations in `from..to` (or `from..` when `to` is `None`) are still to end.
+    pub fn left(&self, id: &str, from: usize, to: Option<usize>) -> usize {
+        self.find(id).map_or(0, |b| {
+            let end = to.unwrap_or(b.ops.len()).min(b.ops.len());
+            let start = from.min(end);
+            b.ops[start..end].iter().filter(|o| !o.state.ended()).count()
+        })
     }
 
     /// The newest first.
@@ -258,8 +310,10 @@ impl Batch {
             let first = self.places.get(&o.key).copied().filter(|&f| !matches!(self.ops[f].state, State::Failed | State::Cancelled));
             if let Some(first) = first {
                 o.source = Some(first);
-                if self.ops[first].state == State::Completed {
-                    (o.state, o.started, o.ended) = (State::Completed, now, now);
+                match self.ops[first].state {
+                    State::Completed => (o.state, o.started, o.ended) = (State::Completed, now, now),
+                    State::Running => (o.state, o.started) = (State::Running, now),
+                    _ => {}
                 }
             } else {
                 self.places.insert(o.key.clone(), place);

@@ -8,6 +8,10 @@ use super::session::{Host, Outcome};
 use crate::cloud::text_at;
 use base64::Engine;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use url::{Host as UrlHost, Url};
+
+const HOSTS_MAX: usize = 200;
 
 /// The hosted server says how to give it a key, which is not how newscrawler gets one.
 const KEY_HINT: &str = "With newscrawler, put the key into FIRECRAWL_API_KEY in this server's environment (the entry's \"env\" in your tool's MCP settings) and start a new session.";
@@ -25,7 +29,7 @@ pub async fn cloud_call<H: Host>(host: &H, cloud: Reach, room: usize, tool: &str
     let Some(mut message) = message_in(&r.body) else {
         return Outcome::Result(answered(tool, &r).map_or_else(|a| a, |v| Answer::shown(v, &[], true)).result());
     };
-    if let Some(e) = message.get("error") {
+    if let Some(e) = message.get("error").filter(|e| e.is_object()) {
         return Outcome::Fault { code: e["code"].as_i64().unwrap_or(-32603), message: text_at(e, "message").into() };
     }
     let mut result = unpacked(message["result"].take());
@@ -39,7 +43,10 @@ pub async fn cloud_call<H: Host>(host: &H, cloud: Reach, room: usize, tool: &str
 
 /// The JSON-RPC answer in a body that is JSON or an event stream.
 fn message_in(body: &str) -> Option<Value> {
-    let answer = |s: &str| parsed(s).filter(|m| m.get("result").is_some() || m.get("error").is_some_and(Value::is_object));
+    let answer = |s: &str| {
+        parsed(s)
+            .filter(|m| m.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && (m.get("result").is_some() || m.get("error").is_some_and(Value::is_object)))
+    };
     if start_of(body, 64).trim_start().starts_with('{') {
         return answer(body);
     }
@@ -61,26 +68,28 @@ fn message_in(body: &str) -> Option<Value> {
 /// The first address in any text of `v` whose host only this machine or its network knows.
 pub async fn private_url<H: Host>(host: &H, v: &Value) -> Option<String> {
     let mut all = vec![];
-    addresses(v, &mut all);
-    let mut seen: Vec<&str> = vec![];
-    for (shown, at) in &all {
-        if seen.contains(&at.as_str()) {
-            continue;
+    addresses(v, false, &mut all);
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for (shown, at) in all {
+        if seen.insert(at.clone()) {
+            unique.push((shown, at));
+            if unique.len() > HOSTS_MAX {
+                return Some(format!("more than {HOSTS_MAX} sites"));
+            }
         }
-        if host.is_private(&format!("http://{at}/")).await {
-            return Some(shown.clone());
-        }
-        seen.push(at);
     }
-    None
+    let checks = unique.iter().map(|(_, at)| async move { host.is_private(&format!("http://{at}/")).await });
+    let results = futures_util::future::join_all(checks).await;
+    results.into_iter().position(|p| p).map(|i| unique[i].0.clone())
 }
 
 /// Adds the addresses in the texts of `v`: each as it is written there, and its host.
-fn addresses(v: &Value, all: &mut Vec<(String, String)>) {
+fn addresses(v: &Value, is_query: bool, all: &mut Vec<(String, String)>) {
     match v {
-        Value::String(s) => addresses_in(s, all),
-        Value::Array(a) => a.iter().for_each(|x| addresses(x, all)),
-        Value::Object(o) => o.values().for_each(|x| addresses(x, all)),
+        Value::String(s) => addresses_in(s, is_query, all),
+        Value::Array(a) => a.iter().for_each(|x| addresses(x, is_query, all)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| addresses(x, k == "query", all)),
         _ => {}
     }
 }
@@ -89,9 +98,9 @@ fn host_of(rest: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or_default()
 }
 
-fn addresses_in(s: &str, all: &mut Vec<(String, String)>) {
+fn addresses_in(s: &str, is_query: bool, all: &mut Vec<(String, String)>) {
     let t = s.trim();
-    if names_host(t) && !t.contains("://") {
+    if !t.contains("://") && names_host(t, is_query) {
         all.push((t.into(), host_of(t).into()));
     }
     let mut done = 0;
@@ -106,21 +115,36 @@ fn addresses_in(s: &str, all: &mut Vec<(String, String)>) {
         // Whatever stands before "http" in a run of letters belongs to the text.
         let scheme = s[start..mark].to_ascii_lowercase();
         let host = host_of(&rest[..end]);
-        if (scheme.ends_with("http") || scheme.ends_with("https")) && !host.is_empty() {
+        if (scheme.ends_with("http") || scheme.ends_with("https")) && !host.is_empty() && Url::parse(&format!("http://{host}/")).is_ok() {
             all.push((s[start..mark + 3 + end].into(), host.into()));
         }
         done = mark + 3;
     }
 }
 
-/// Whether all of `t` reads as a host, with or without a port and a path.
-fn names_host(t: &str) -> bool {
+/// Whether all of `t` reads as a valid host, with or without a port and a path.
+/// Under a free-text `query` field, only IP literals, `localhost`, and private TLDs count as bare hosts
+/// so benign dotted tokens like `"main.rs"` or `"Cargo.toml"` do not trigger live DNS lookups.
+fn names_host(t: &str, is_query: bool) -> bool {
     let host = host_of(t);
     if host.is_empty() || host.len() > 300 || !host.chars().all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || ".-:[]_".contains(c)) {
         return false;
     }
-    let name = host.split(':').next().unwrap_or_default();
-    host.starts_with('[') || name.eq_ignore_ascii_case("localhost") || (!name.starts_with('.') && name.rsplit_once('.').is_some_and(|(_, end)| !end.is_empty()))
+    let Ok(u) = Url::parse(&format!("http://{host}/")) else { return false };
+    match u.host() {
+        Some(UrlHost::Ipv4(_) | UrlHost::Ipv6(_)) => true,
+        Some(UrlHost::Domain(d)) => {
+            let low = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
+            if low == "localhost" {
+                return true;
+            }
+            if is_query {
+                return [".localhost", ".local", ".internal", ".home.arpa", ".lan"].iter().any(|e| low.len() > e.len() && low.ends_with(e));
+            }
+            !low.starts_with('.') && low.rsplit_once('.').is_some_and(|(_, end)| !end.is_empty())
+        }
+        None => false,
+    }
 }
 
 /// `result` with the answer itself where the hosted server put it into an attached file. It does so

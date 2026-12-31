@@ -243,3 +243,35 @@ fn init_never_writes_a_key_and_says_which_tools_may_not_get_it() {
     }
     assert!(said.matches("may not pass FIRECRAWL_API_KEY and FIRECRAWL_CLOUD on from your shell").count() == 3 && !said.contains("fc-secret"));
 }
+
+#[test]
+fn settings_jsonc_edge_cases_windows_exe_and_broken_or_extensionless_symlinks() {
+    let entry = Entry { command: "/usr/local/bin/newscrawler".into(), args: vec!["mcp".into()], pass: vec![] };
+    // Block comment before comma on same line.
+    let block_comma = "{\n  \"mcpServers\": {\n    \"x\": {} /* note */ ,\n  }\n}\n";
+    let edited = edit_json(block_comma, "firecrawl", &entry).unwrap();
+    assert!(edited.text.contains("\"firecrawl\""));
+    // Dropping last member with trailing comma leaves valid JSON.
+    let trailing = "{\n  \"mcpServers\": {\n    \"x\": {},\n    \"firecrawl\": {\"command\":\"newscrawler\",\"args\":[\"mcp\"]},\n  }\n}\n";
+    let edited2 = edit_json(trailing, "firecrawl", &entry).unwrap();
+    assert!(edited2.text.contains("\"firecrawl\""));
+    // Windows .exe binary preserves flags and is detected as existing Firecrawl server.
+    let win = "{\n  \"mcpServers\": {\n    \"firecrawl\": {\"command\": \"C:\\\\bin\\\\newscrawler.exe\", \"args\": [\"mcp\", \"--public-only\"]},\n    \"other\": {\"command\": \"C:\\\\bin\\\\fcb.exe\", \"args\": [\"mcp\"]}\n  }\n}\n";
+    let edited3 = edit_json(win, "firecrawl", &entry).unwrap();
+    assert!(edited3.text.contains("--public-only") && edited3.also == ["other"], "{edited3:?}");
+    // Symlinked .codex/config.toml pointing to extensionless dotfile is still edited as TOML; broken symlink is refused.
+    #[cfg(unix)]
+    {
+        let w = World::new("symlink-toml");
+        w.put("dotfiles/codex_cfg", "model = \"m\"\n");
+        fs::create_dir_all(w.at.join("h/.codex")).unwrap();
+        std::os::unix::fs::symlink(w.at.join("dotfiles/codex_cfg"), w.at.join("h/.codex/config.toml")).unwrap();
+        assert_eq!(w.init(&["--agent", "codex"]).0, 0);
+        assert!(w.text("dotfiles/codex_cfg").contains("[mcp_servers.firecrawl]"));
+        fs::create_dir_all(w.at.join("h/.cursor")).unwrap();
+        std::os::unix::fs::symlink(w.at.join("does-not-exist"), w.at.join("h/.cursor/mcp.json")).unwrap();
+        let (code, said) = w.init(&["--agent", "cursor"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(fs::symlink_metadata(w.at.join("h/.cursor/mcp.json")).unwrap().file_type().is_symlink());
+    }
+}

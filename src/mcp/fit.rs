@@ -65,9 +65,11 @@ fn piece_end(s: &str, from: usize, room: usize) -> usize {
     let end = s.floor_char_boundary(from + most);
     let far = from + most / 5 * 4;
     for mark in ["\n\n", "\n", " "] {
-        let at = from + s[from..end].rfind(mark).unwrap_or(0) + mark.len();
-        if at > far {
-            return at;
+        if let Some(pos) = s[from..end].rfind(mark) {
+            let at = from + pos + mark.len();
+            if at > far {
+                return at;
+            }
         }
     }
     end
@@ -177,7 +179,9 @@ pub fn fit_page(v: Value, offset: usize, most: usize, again: &Again) -> Value {
         says.push(if end < whole.len() { again.rest(end) } else { "It ends here.".into() });
     }
     let mut out = Obj::new();
-    out.insert("warning".into(), says.join(" ").into());
+    if !says.is_empty() {
+        out.insert("warning".into(), says.join(" ").into());
+    }
     if !name.is_empty() {
         out.insert(name, whole[start..end].into());
     }
@@ -206,8 +210,10 @@ pub fn fit_list(mut o: Obj, name: &str, entries: Vec<Value>, offset: usize, tota
     let left = if room == 0 { usize::MAX / 2 } else { room.saturating_sub(used).max(4000) };
     let n = fitting(&entries, left);
     let shown: Vec<Value> = entries.into_iter().take(n).map(|x| if n == 1 && x.is_object() { fit_entry(x, left) } else { x }).collect();
-    if offset > 0 && n == 0 && offset >= total {
-        says.push(format!("Offset {} is past the end: there are {} {what}.", grouped(offset), grouped(total)));
+    if n == 0 {
+        if offset > 0 {
+            says.push(format!("Offset {} is past the end: there are {} {what}.", grouped(offset), grouped(total)));
+        }
     } else if offset + n < total || offset > 0 {
         says.push(format!("These are {what} {} to {} of {}.", grouped(offset + 1), grouped(offset + n), grouped(total)));
         if offset + n < total {
@@ -237,7 +243,7 @@ pub fn fit_result(v: Value, room: usize) -> Value {
     let mut o = members(v);
     let (files, texts): (Vec<Value>, Vec<Value>) = o.get("content").cloned().map(items).unwrap_or_default().into_iter().partition(is_file);
     let mut content = if let Some(s) = o.get("structuredContent").filter(|s| s.is_object()) {
-        if shown_len(s) <= room {
+        if shown_len(s) <= room && texts.iter().map(shown_len).sum::<usize>() <= room {
             return o.into();
         }
         let mut short = members(shorten(s, room.saturating_sub(SAYS_ROOM)));

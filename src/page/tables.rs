@@ -108,15 +108,15 @@ fn table_shape(c: &mut Place, h: &[u8], t: &Tree, i: usize, at: &Attrs) -> Table
             rows += 1;
         } else if x.is(W_CELL) {
             w.end_cell();
-            headed |= x.tag == K_TH;
             cell_end = x.end();
             if x.has_attrs() {
                 let own = parse_attrs(h, x);
-                if is_hidden(h, t, j, &own) || (!headed && is_furniture(c, h, t, j, &own)) {
+                if is_hidden(h, t, j, &own) || (!(headed || x.tag == K_TH) && is_furniture(c, h, t, j, &own)) {
                     j = cell_end;
                     continue;
                 }
             }
+            headed |= x.tag == K_TH;
             row = uncover(&mut covered, row, 0);
             cells += 1;
             most = most.max(row + 1);

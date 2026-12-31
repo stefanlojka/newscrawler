@@ -254,3 +254,20 @@ fn files_of_certificate_authorities_that_are_missing_empty_or_not_pem_are_refuse
     assert!(crate::net::certificates_in(&[]).unwrap().is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_net_refuses_plaintext_http_for_non_loopback_hosts() {
+    let names = Arc::new(Names { fixed: Some(|_| vec!["93.184.215.14"]), ..Names::default() });
+    let strict = crate::net::Net::new(crate::net::NetConfig::new(true, true, crate::net::Trust::default()), names);
+    let err = strict.send(&Request::new(Method::GET, "http://api.example.com/v2/scrape", Duration::from_secs(5), 1024)).await.unwrap_err();
+    assert!(matches!(err, NetError::Tls(_)), "{err:?}");
+}
+
+#[test]
+fn meta_refresh_ignores_comments_scripts_and_negative_waits() {
+    use crate::scrape::refresh_target;
+    assert_eq!(refresh_target("<!-- <meta http-equiv='refresh' content='0;url=/x'> --><p>ok</p>", "https://e.com/"), None);
+    assert_eq!(refresh_target("<script>var s = '<meta http-equiv=refresh content=0;url=/x>';</script>", "https://e.com/"), None);
+    assert_eq!(refresh_target("<meta http-equiv='refresh' content='-1;url=/x'>", "https://e.com/"), None);
+    assert_eq!(refresh_target("<meta http-equiv='refresh' content='0; URL = /next'>", "https://e.com/").as_deref(), Some("https://e.com/next"));
+}

@@ -137,11 +137,11 @@ pub fn resolve(base: &str, to: &str) -> Option<Url> {
     Url::parse(base).ok()?.join(to).ok()
 }
 
-/// All that `from` gives, unless that is more than a body may unpack to.
-fn unpacked(from: impl Read) -> Option<Vec<u8>> {
+/// All that `from` gives, unless that is more than `limit` bytes.
+fn unpacked_max(from: impl Read, limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    from.take(MAX_UNPACKED as u64 + 1).read_to_end(&mut out).ok()?;
-    (out.len() <= MAX_UNPACKED).then_some(out)
+    from.take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= limit).then_some(out)
 }
 
 pub fn is_gzip(b: &[u8]) -> bool {
@@ -152,11 +152,9 @@ pub fn is_gzip(b: &[u8]) -> bool {
 pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
     let (mut out, mut rest) = (Vec::new(), b);
     while is_gzip(rest) {
+        let left = MAX_UNPACKED.saturating_sub(out.len());
         let mut part = flate2::bufread::GzDecoder::new(rest);
-        out.append(&mut unpacked(&mut part)?);
-        if out.len() > MAX_UNPACKED {
-            return None;
-        }
+        out.append(&mut unpacked_max(&mut part, left)?);
         rest = part.into_inner();
     }
     (!is_gzip(b) || !out.is_empty() || rest.is_empty()).then_some(out)
@@ -167,16 +165,20 @@ pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
 pub fn plain_body(r: &mut Response) -> Option<Vec<u8>> {
     let enc = r.header("content-encoding").to_ascii_lowercase();
     let b = std::mem::take(&mut r.body);
+    if !b.is_empty() && is_foreign(&enc) {
+        return None;
+    }
     if enc.contains("gzip") {
         // Some say gzip and send the page as it is.
         return if is_gzip(&b) { gunzip(&b) } else { Some(b) };
     }
     if enc.contains("deflate") && !b.is_empty() {
         // With zlib's wrapping, as the standard says, or without, as some servers have it.
-        return unpacked(flate2::read::ZlibDecoder::new(&b[..])).or_else(|| unpacked(flate2::read::DeflateDecoder::new(&b[..])));
+        return unpacked_max(flate2::read::ZlibDecoder::new(&b[..]), MAX_UNPACKED)
+            .or_else(|| unpacked_max(flate2::read::DeflateDecoder::new(&b[..]), MAX_UNPACKED));
     }
     // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
-    (b.is_empty() || !is_foreign(&enc)).then_some(b)
+    Some(b)
 }
 
 /// Whether a body is compressed in a way that is never asked for and can't be read.

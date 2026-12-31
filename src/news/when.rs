@@ -83,9 +83,9 @@ impl Span {
         (0..n).map(|k| Span { from: at(k), to: if k + 1 == n { self.to } else { at(k + 1) } }).collect()
     }
 
-    /// The end of the last day is the start of the next one, so this is a second before.
+    /// The end of the last day is the start of the next one, so this is a second before (clamped to `from`).
     fn last_moment(&self) -> Timestamp {
-        moment(self.to.as_second() - 1).unwrap_or(self.to)
+        moment(self.to.as_second() - 1).unwrap_or(self.to).max(self.from)
     }
 
     /// The first and the last day, as "2026-11-01".

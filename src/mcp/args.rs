@@ -287,7 +287,11 @@ fn check_object(schema: &Value, mut o: Obj, at: &str, wrong: &mut Wrong) -> Valu
         }
     }
     let more = &schema["additionalProperties"];
-    if more.is_object() || *more == true {
+    if more.is_object() {
+        for (k, v) in o {
+            out.insert(k.clone(), check(more, v, &inside(at, &k), wrong));
+        }
+    } else if *more == true {
         out.extend(o);
     }
     out.into()

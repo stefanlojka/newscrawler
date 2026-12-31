@@ -29,6 +29,36 @@ async fn private_addresses_are_found_wherever_they_are() {
     ] {
         assert_eq!(private_url(&host, &args).await.unwrap_or_default(), want);
     }
+    // Benign dotted/colon/bracket tokens must not trigger fail-closed private_address refusals or query DNS lookups.
+    let names = std::sync::Arc::new(crate::net::Names { fixed: Some(|_| vec!["93.184.215.14"]), ..crate::net::Names::default() });
+    struct RealPrivate(std::sync::Arc<crate::net::Names>);
+    impl super::super::session::Host for RealPrivate {
+        async fn call(&self, _: crate::api::Request) -> crate::api::Reply {
+            unreachable!()
+        }
+        async fn hosted(&self, _: String) -> crate::api::Reply {
+            unreachable!()
+        }
+        async fn parse(&self, _: &str, _: &str, _: &str) -> crate::api::Reply {
+            unreachable!()
+        }
+        async fn is_private(&self, url: &str) -> bool {
+            crate::private::is_private_url(&self.0, url).await
+        }
+    }
+    let real = RealPrivate(names);
+    for benign in [
+        json!({ "query": "main.rs:foo" }),
+        json!({ "query": "Error.code:ECONNREFUSED" }),
+        json!({ "query": "v1.0:beta" }),
+        json!({ "query": "[Vec]" }),
+        json!({ "query": "Cargo.toml" }),
+        json!({ "text": "main.rs:foo" }),
+    ] {
+        assert_eq!(private_url(&real, &benign).await, None, "{benign}");
+    }
+    assert_eq!(private_url(&real, &json!({ "query": "localhost" })).await.as_deref(), Some("localhost"));
+    assert_eq!(private_url(&real, &json!({ "query": "http://127.0.0.1/a" })).await.as_deref(), Some("http://127.0.0.1/a"));
 }
 
 #[tokio::test]

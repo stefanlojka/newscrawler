@@ -233,6 +233,7 @@ impl Response {
     }
 }
 
+#[derive(Clone)]
 pub struct NetConfig {
     /// Whether private addresses may be reached.
     pub open: bool,
@@ -359,7 +360,10 @@ impl Net {
                     let second = match self.second.get() {
                         Some(c) => c,
                         None => {
-                            let made = tokio::task::block_in_place(|| Clients::new(&self.config, &self.names, Roots::System));
+                            let (cfg, names) = (self.config.clone(), self.names.clone());
+                            let made = tokio::task::spawn_blocking(move || Clients::new(&cfg, &names, Roots::System))
+                                .await
+                                .map_err(|e| NetError::Tls(format!("could not load system certificates: {e}")))?;
                             self.second.get_or_init(|| made)
                         }
                     };
@@ -373,6 +377,9 @@ impl Net {
 
     async fn through(&self, clients: &Clients, req: &Request, fresh: bool) -> Result<Response, NetError> {
         let url = Url::parse(&req.url).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+        if self.config.strict && url.scheme() != "https" && !is_loopback_url(&url) {
+            return Err(NetError::Tls("this request requires HTTPS (TLS 1.3)".into()));
+        }
         #[cfg(test)]
         let url = self.config.routed(url);
         // An address instead of a name is never looked up.
@@ -405,6 +412,16 @@ impl Net {
             body.extend_from_slice(&chunk);
         }
         Ok(Response { url: req.url.clone(), status: r.status().as_u16(), headers: r.headers().clone(), body })
+    }
+}
+
+/// Whether `url` explicitly targets loopback (used to permit local mock servers in strict mode).
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(a)) => a.is_loopback(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
     }
 }
 

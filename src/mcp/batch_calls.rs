@@ -1,7 +1,7 @@
 //! The batch tools. Batches of scrapes run on this machine; the rest is the Cloud's.
 
 use super::answer::{Answer, answered, status_code, text_block};
-use super::batch::{BATCH_WORKERS, BATCHES_MOST, Job, OPS_MOST, Op, Wanted};
+use super::batch::{BATCH_WORKERS, BATCHES_MOST, CreateError, Job, OPS_MOST, Op, Wanted};
 use super::calls::{page_of, post};
 use super::catalog::{Reach, output_of};
 use super::exports::{COLUMNS, FORMATS, MARKDOWN, export_bytes};
@@ -60,7 +60,7 @@ struct Written {
 /// An operation as it was sent, ready to run; or the member that is wrong and why.
 fn op_of(v: &Value, now: u64) -> Result<Op, String> {
     let mut o = members(v.clone());
-    let url = text(&o, "url").to_owned();
+    let url = text(&o, "url").trim().to_owned();
     if url.is_empty() {
         return Err("url: a \"scrape\" needs a url".into());
     }
@@ -156,7 +156,7 @@ impl<H: Host> Session<H> {
         let turn = match tool {
             "create" | "run" => self.batch_run(&c, args, tool == "create", caller).await,
             "status" => self.batch_status(&c, args, caller).await,
-            "export" => self.batch_export(&c, &args),
+            "export" => self.batch_export(&c, &args).await,
             _ => self.batch_cancel(&c, &args),
         };
         match turn {
@@ -221,6 +221,7 @@ impl<H: Host> Session<H> {
             let why = match self.cloud {
                 Reach::Account => return Turn::Cloud,
                 Reach::Off => &self.no_cloud,
+                Reach::Open if !self.no_cloud.is_empty() => &self.no_cloud,
                 Reach::Open => "which needs an account: set FIRECRAWL_API_KEY",
             };
             return Self::api_error(c, 400, format!("ops.{i}.op: \"{kind}\" runs on Firecrawl Cloud, {why}. This machine runs \"scrape\"."));
@@ -233,31 +234,39 @@ impl<H: Host> Session<H> {
                 Err(fault) => return Self::api_error(c, 400, format!("ops.{i}.{fault}")),
             }
         }
-        if fresh {
-            id = format!("job_{}", hex::<12>());
-            if !self.book().create(&id, take(&mut args, "label").unwrap_or_default(), now) {
-                return Self::api_error(c, 429, format!("{BATCHES_MOST} batches are still running. Wait for one, or cancel one with {BATCH_TOOLS}cancel."));
-            }
-        }
         let count = ops.len();
         let limit = take_count(&mut args, "concurrency").min(BATCH_WORKERS);
-        let first = self.book().add(&id, ops, limit, now);
-        let Some(first) = first else {
-            return Self::api_error(c, 400, format!("A batch has at most {} operations. Use jobId \"new\" for more.", grouped(OPS_MOST)));
+        let first = if fresh {
+            id = format!("job_{}", hex::<12>());
+            match self.book().create_with_ops(&id, take(&mut args, "label").unwrap_or_default(), ops, limit, now) {
+                Ok(first) => first,
+                Err(CreateError::TooManyBatches) => {
+                    return Self::api_error(c, 429, format!("{BATCHES_MOST} batches are still running. Wait for one, or cancel one with {BATCH_TOOLS}cancel."));
+                }
+                Err(CreateError::TooManyOps) => {
+                    return Self::api_error(c, 400, format!("A batch has at most {} operations. Use jobId \"new\" for more.", grouped(OPS_MOST)));
+                }
+            }
+        } else {
+            let Some(first) = self.book().add(&id, ops, limit, now) else {
+                return Self::api_error(c, 400, format!("A batch has at most {} operations. Use jobId \"new\" for more.", grouped(OPS_MOST)));
+            };
+            first
         };
+        let end = first + count;
         self.pump_batches();
         let wait = !is_async.unwrap_or(count > WAITED_OPS && export.is_none());
         if wait {
-            self.wait_for(&id, first, count, WAIT_MOST, caller).await;
+            self.wait_for(&id, first, Some(end), count, WAIT_MOST, caller).await;
             if caller.gone() {
-                self.book().cancel(&id, first, wall_ms());
+                self.book().cancel(&id, first, Some(end), wall_ms());
                 return told("The batch was cancelled.".into());
             }
         }
         let mut o = Obj::new();
         let mut says = vec![];
         if let Some(e) = export {
-            match self.write_export(&id, &members(e), self.room / 2) {
+            match self.write_export(&id, &members(e), self.room / 2).await {
                 Ok(done) => {
                     o.insert("export".into(), done.json);
                     says.extend(done.says);
@@ -273,12 +282,12 @@ impl<H: Host> Session<H> {
         Turn::Here(self.ops_answer(c, &id, o, says, w))
     }
 
-    /// Waits until the operations of a batch from place `first` on have ended, for `most` at most.
-    async fn wait_for(&self, id: &str, first: usize, count: usize, most: Duration, caller: &Caller) {
+    /// Waits until the operations of a batch in `first..to` have ended, for `most` at most.
+    async fn wait_for(&self, id: &str, first: usize, to: Option<usize>, count: usize, most: Duration, caller: &Caller) {
         let until = Instant::now() + most;
         let (mut pause, mut last) = (2, 0);
         loop {
-            let left = self.book().left(id, first);
+            let left = self.book().left(id, first, to);
             if left == 0 || caller.gone() || Instant::now() >= until {
                 return;
             }
@@ -287,7 +296,10 @@ impl<H: Host> Session<H> {
                 last = done;
                 caller.progress(done, count, format!("{done} of {count} operations")).await;
             }
-            tokio::time::sleep(Duration::from_millis(pause)).await;
+            tokio::select! {
+                _ = caller.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(pause)) => {}
+            }
             pause = (pause + pause / 2).min(100);
         }
     }
@@ -309,8 +321,8 @@ impl<H: Host> Session<H> {
                 0 => 15_000,
                 asked => asked.clamp(100, 30_000),
             };
-            let left = self.book().left(&id, 0);
-            self.wait_for(&id, 0, left, Duration::from_millis(ms as u64), caller).await;
+            let left = self.book().left(&id, 0, None);
+            self.wait_for(&id, 0, None, left, Duration::from_millis(ms as u64), caller).await;
         }
         // The older tool sends the results unless it is told not to.
         let data = (c.old && c.raw.get("includeData").is_none()) || args.get("includeData") == Some(&Value::Bool(true));
@@ -428,12 +440,12 @@ impl<H: Host> Session<H> {
         Answer::shown(out.into(), output_of(&format!("{BATCH_TOOLS}{tool}")), true)
     }
 
-    fn batch_export(&self, c: &BatchCall<'_>, args: &Obj) -> Turn {
+    async fn batch_export(&self, c: &BatchCall<'_>, args: &Obj) -> Turn {
         let id = text(args, "jobId");
         if !self.has_batch(id) {
             return self.elsewhere(c);
         }
-        let done = match self.write_export(id, args, self.room) {
+        let done = match self.write_export(id, args, self.room).await {
             Ok(w) => w,
             Err(fault) => return Self::api_error(c, 400, fault),
         };
@@ -455,7 +467,7 @@ impl<H: Host> Session<H> {
 
     /// Writes an export to a file that only this user can read, and describes it. The text is in the
     /// description if it fits in `room` bytes and was not declined.
-    fn write_export(&self, id: &str, options: &Obj, room: usize) -> Result<Written, String> {
+    async fn write_export(&self, id: &str, options: &Obj, room: usize) -> Result<Written, String> {
         let kind = FORMATS.iter().find(|f| f.name == text(options, "format")).unwrap_or(&MARKDOWN);
         let columns = options.get("columns").cloned().map(j::items).unwrap_or_default();
         let mut columns: Vec<String> = columns.iter().map(|c| c.as_str().unwrap_or_default().to_owned()).collect();
@@ -468,18 +480,27 @@ impl<H: Host> Session<H> {
         let tag = text(options, "tag");
         let all = text(options, "status") == "all";
         let now = wall_ms();
-        let (rows, bytes) = {
+        // Snapshot under lock so serialization and file I/O never block other batch tasks or Tokio workers.
+        let (snapshot, places) = {
             let book = self.book();
             let b = book.find(id).ok_or("Job not found.")?;
             let wanted = |o: &Op| (all || o.state == batch::State::Completed) && (tag.is_empty() || o.tag == tag);
             let places: Vec<usize> = (0..b.ops.len()).filter(|&k| wanted(&b.ops[k])).collect();
-            (places.len(), export_bytes(b, &places, kind, &columns, now))
+            (b.clone(), places)
         };
+        let rows = places.len();
         let name = format!("{id}.{}", kind.ending);
         let export_id = format!("exp_{}", hex::<12>());
         let folder = self.temp.join(format!("firecrawl-{export_id}"));
         let path = folder.join(&name);
-        save(&folder, &path, &bytes).map_err(|e| format!("cannot write {}: {}", path.display(), why(&e)))?;
+        let (folder_bg, path_bg) = (folder.clone(), path.clone());
+        let bytes = tokio::task::spawn_blocking(move || {
+            let bytes = export_bytes(&snapshot, &places, kind, &columns, now);
+            save(&folder_bg, &path_bg, &bytes).map_err(|e| format!("cannot write {}: {}", path_bg.display(), why(&e)))?;
+            Ok::<Vec<u8>, String>(bytes)
+        })
+        .await
+        .map_err(|_| "export task failed".to_owned())??;
         let mut o = json!({
             "id": export_id,
             "jobId": id,
@@ -516,7 +537,7 @@ impl<H: Host> Session<H> {
         if !self.has_batch(id) {
             return self.elsewhere(c);
         }
-        let cancelled = self.book().cancel(id, 0, wall_ms());
+        let cancelled = self.book().cancel(id, 0, None, wall_ms());
         self.with_job(members(json!({ "success": true, "cancelledOps": cancelled })), id, "firecrawl_batch_cancel")
     }
 }

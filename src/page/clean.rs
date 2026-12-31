@@ -1,5 +1,7 @@
 //! The `html` format: the page's own HTML without what is not content, the addresses of links and
 //! images made whole. What to leave out is decided by the same rules as for Markdown.
+//! Note: this produces cleaned content HTML, not XSS-sanitized HTML (original attributes such as
+//! event handlers or `javascript:` links are preserved verbatim; sanitize before rendering in a DOM).
 
 use super::links::*;
 use super::rules::*;
@@ -13,8 +15,10 @@ struct Cleaner<'a> {
     site: &'a Site,
     out: Vec<u8>,
     place: Place,
-    /// Elements whose end tags have not been written: the node, and where it ends.
-    open: Vec<(usize, usize)>,
+    /// Elements whose end tags have not been written: the node, where it ends, and whether it raised `in_main`.
+    open: Vec<(usize, usize, bool)>,
+    /// End indices of unchosen `<main>`/`<article>`/`[role=main]` ancestors under `includeTags`.
+    main_ends: Vec<usize>,
     /// How many pre and a elements are open.
     pres: usize,
     links: usize,
@@ -116,7 +120,14 @@ impl Cleaner<'_> {
 
     /// Writes the end tags of what ends before node `i`.
     fn close_tags(&mut self, i: usize) {
-        while let Some(&(node, end)) = self.open.last() {
+        while let Some(&end) = self.main_ends.last() {
+            if end > i {
+                break;
+            }
+            self.main_ends.pop();
+            self.place.in_main -= 1;
+        }
+        while let Some(&(node, end, is_main)) = self.open.last() {
             if end > i {
                 return;
             }
@@ -128,8 +139,10 @@ impl Cleaner<'_> {
             match x.tag {
                 K_PRE => self.pres -= 1,
                 K_A => self.links -= 1,
-                K_MAIN | K_ARTICLE => self.place.in_main -= 1,
                 _ => {}
+            }
+            if is_main {
+                self.place.in_main -= 1;
             }
             if self.heading == node {
                 self.heading = 0;
@@ -153,11 +166,14 @@ impl Cleaner<'_> {
         if x.is(W_VOID) || (x.has_attrs() && self.h[to - 2] == b'/' && x.end() == i + 1 && drawn) {
             return;
         }
+        let is_main = matches!(x.tag, K_MAIN | K_ARTICLE) || (x.has_attrs() && node_attr(self.h, x, K_ROLE).of(self.h) == b"main");
         match x.tag {
             K_PRE => self.pres += 1,
             K_A => self.links += 1,
-            K_MAIN | K_ARTICLE => self.place.in_main += 1,
             _ => {}
+        }
+        if is_main {
+            self.place.in_main += 1;
         }
         if x.is(W_HEADING) && self.heading == 0 {
             self.heading = i;
@@ -167,14 +183,14 @@ impl Cleaner<'_> {
         while j > 0 && self.open[j - 1].1 < x.end() {
             j -= 1;
         }
-        self.open.insert(j, (i, x.end()));
+        self.open.insert(j, (i, x.end(), is_main));
     }
 }
 
 /// Writes a page as HTML, and says whether it was too large to be written whole.
 pub(super) fn write_html(h: &[u8], t: &Tree, site: &Site, place: Place, picks: &Picks) -> (String, bool) {
     let out = Vec::with_capacity((h.len() / 4 + 1024).min(1 << 20));
-    let mut c = Cleaner { h, t, site, out, place, open: vec![], pres: 0, links: 0, heading: 0 };
+    let mut c = Cleaner { h, t, site, out, place, open: vec![], main_ends: vec![], pres: 0, links: 0, heading: 0 };
     let room = room_for(h);
     let n = t.nodes.len();
     let (mut i, mut inside) = (1, 0);
@@ -194,6 +210,18 @@ pub(super) fn write_html(h: &[u8], t: &Tree, site: &Site, place: Place, picks: &
         let chosen = picks.is_chosen(i);
         if !picks.include.is_empty() && i >= inside {
             if !chosen {
+                if x.tag == K_TEMPLATE || x.tag == K_HEAD || x.is(W_RAW) {
+                    i = next;
+                    continue;
+                }
+                if matches!(x.tag, K_MAIN | K_ARTICLE) || (x.has_attrs() && node_attr(h, x, K_ROLE).of(h) == b"main") {
+                    c.place.in_main += 1;
+                    let mut j = c.main_ends.len();
+                    while j > 0 && c.main_ends[j - 1] < next {
+                        j -= 1;
+                    }
+                    c.main_ends.insert(j, next);
+                }
                 i += 1;
                 continue;
             }

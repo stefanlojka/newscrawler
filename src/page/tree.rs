@@ -561,6 +561,9 @@ impl Builder {
             if h.get(at + 4) == Some(&b'>') {
                 return at + 5;
             }
+            if h[at + 4..].starts_with(b"->") {
+                return at + 6;
+            }
             let e = find(h, at + 4, n, "-->");
             return if e >= n { n } else { e + 3 };
         }
@@ -657,7 +660,7 @@ impl Builder {
         if node.tag == K_NOSCRIPT {
             self.t.noscript += to - from;
         }
-        if node.tag == K_SCRIPT && self.t.notes.len() < NOTES_MAX && find(h, node.attrs(), from, "ld+json") < from {
+        if node.tag == K_SCRIPT && self.t.notes.len() < NOTES_MAX && has_ci(&h[node.attrs()..from], b"ld+json") {
             self.t.notes.push(i);
         }
         if to >= n {
@@ -703,7 +706,7 @@ fn raw_end(h: &[u8], t: u64, len: usize, from: usize) -> usize {
         if e > h.len() {
             return h.len();
         }
-        if key(h, i + 2, e) == t && (e == h.len() || !is_name_byte(h[e])) {
+        if key(h, i + 2, e) == t && e < h.len() && (is_ws(h[e]) || h[e] == b'/' || h[e] == b'>') {
             return i;
         }
         i += 2;

@@ -50,7 +50,8 @@ pub(super) fn parse_attrs(h: &[u8], x: &Node) -> Attrs {
     at
 }
 
-keys! { K_ROLE = "role", K_ARIA_LABEL = "aria-label", K_ARIA_HIDDEN = "aria-hidden", K_HIDDEN = "hidden", K_COOKIE_CONSENT = "cookie consent" }
+pub(super) const K_ROLE: u64 = k("role");
+keys! { K_ARIA_LABEL = "aria-label", K_ARIA_HIDDEN = "aria-hidden", K_HIDDEN = "hidden", K_COOKIE_CONSENT = "cookie consent" }
 
 /// Classes and ids that mark page furniture, by Firecrawl's lists.
 const N_FURNITURE: u32 = 1;
@@ -79,7 +80,7 @@ const NAME_MAX: usize = 37;
 /// The marks of all names in `v`, which has blanks between them.
 pub(super) fn name_marks(names: &Tags, h: &[u8], v: Span) -> u32 {
     let mut all = 0;
-    let consent = v.e - v.s >= 12 && (has(h, v, "ookie") || has(h, v, "onsent"));
+    let consent = v.e - v.s >= 12 && (has_ci(v.of(h), b"ookie") || has_ci(v.of(h), b"onsent"));
     for name in v.of(h).split(|&b| is_ws(b)) {
         if name.len() > 1 && name.len() <= NAME_MAX {
             all |= names.of(key_of(name));
@@ -94,21 +95,22 @@ pub(super) fn name_marks(names: &Tags, h: &[u8], v: Span) -> u32 {
 /// Whether a name belongs to a cookie banner: "site-cookie-notice", "consentBanner", "popup-cookies".
 /// A blog names a post by its tags, "tag-cookie-banner", which says what it is about.
 fn asks_consent(n: &[u8]) -> bool {
-    if n.starts_with(b"tag-") || n.starts_with(b"category-") {
+    if (n.len() >= 4 && n[..4].eq_ignore_ascii_case(b"tag-")) || (n.len() >= 9 && n[..9].eq_ignore_ascii_case(b"category-")) {
         return false;
     }
-    let e = n.len();
-    let i = find(n, 0, e, "ookie");
+    let low: Vec<u8> = n.iter().map(u8::to_ascii_lowercase).collect();
+    let e = low.len();
+    let i = find(&low, 0, e, "ookie");
     let mut after = i + 5;
     if i >= e {
-        let j = find(n, 0, e, "onsent");
-        return j < e && begins(n, past_dash(n, j + 6), "banner");
+        let j = find(&low, 0, e, "onsent");
+        return j < e && begins(&low, past_dash(&low, j + 6), "banner");
     }
-    if after < e && n[after] == b's' {
+    if after < e && low[after] == b's' {
         after += 1;
     }
-    let rest = past_dash(n, after);
-    if ["consent", "banner", "notice", "modal", "popup"].iter().any(|w| begins(n, rest, w)) {
+    let rest = past_dash(&low, after);
+    if ["consent", "banner", "notice", "modal", "popup"].iter().any(|w| begins(&low, rest, w)) {
         return true;
     }
     if after < e || i < 7 {
@@ -116,10 +118,10 @@ fn asks_consent(n: &[u8]) -> bool {
     }
     // The letter before "ookie" is its first one.
     let mut before = i - 1;
-    while before > 0 && (n[before - 1] == b'-' || n[before - 1] == b'_') {
+    while before > 0 && (low[before - 1] == b'-' || low[before - 1] == b'_') {
         before -= 1;
     }
-    ["notice", "popup", "banner"].iter().any(|w| before >= w.len() && begins(&n[..before], before - w.len(), w))
+    ["notice", "popup", "banner"].iter().any(|w| before >= w.len() && begins(&low[..before], before - w.len(), w))
 }
 
 fn past_dash(n: &[u8], i: usize) -> usize {

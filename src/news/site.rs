@@ -137,13 +137,15 @@ fn bar(home: &str, rest: &str) -> String {
 }
 
 fn page(title: &str, bar: &str, main: &str) -> String {
+    // Normalize CRLF -> LF so CSP script hashes match browser HTML line-ending normalization on Windows builds.
+    let script = SCRIPT.replace("\r\n", "\n");
     // The browser runs only the script with this fingerprint.
-    let ours = STANDARD.encode(Sha256::digest(SCRIPT));
+    let ours = STANDARD.encode(Sha256::digest(script.as_bytes()));
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n{OURS}\n\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{ours}'; base-uri 'none'; form-action 'none'\">\n\
 <meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>{}</title>\n<style>\n{STYLE}</style>\n<script>{SCRIPT}</script>\n</head>\n<body>\n{bar}{main}</body>\n</html>\n",
+<title>{}</title>\n<style>\n{STYLE}</style>\n<script>{script}</script>\n</head>\n<body>\n{bar}{main}</body>\n</html>\n",
         html(title)
     )
 }
@@ -281,7 +283,13 @@ pub fn topic_name(topic: &str, from: &str, to: &str) -> String {
     let words: String = topic.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     let mut slug = String::from("topic");
     for w in words.split_whitespace() {
-        if slug.len() + w.len() > 80 {
+        if slug.len() + 1 + w.len() > 80 {
+            if slug == "topic" {
+                let cut = w.floor_char_boundary(74);
+                if cut > 0 {
+                    slug = format!("{slug}-{}", &w[..cut]);
+                }
+            }
             break;
         }
         slug = format!("{slug}-{w}");
@@ -297,32 +305,73 @@ fn told(path: &Path, e: &std::io::Error) -> String {
     format!("{}: {}", path.display(), why(e))
 }
 
-/// The names of the files in `dir` that end in `ending`, without it.
+/// The names of the regular files in `dir` that end in `ending`, without it.
 fn names_in(dir: &Path, ending: &str) -> Result<Vec<String>, String> {
     let all = std::fs::read_dir(dir).map_err(|e| told(dir, &e))?;
-    let mut names: Vec<String> =
-        all.filter_map(|f| f.ok()?.file_name().to_str()?.strip_suffix(ending).map(Into::into)).filter(|n: &String| is_report(n)).collect();
+    let mut names: Vec<String> = all
+        .filter_map(|f| {
+            let f = f.ok()?;
+            f.file_type().ok()?.is_file().then_some(())?;
+            f.file_name().to_str()?.strip_suffix(ending).map(Into::into)
+        })
+        .filter(|n: &String| is_report(n))
+        .collect();
     names.sort();
     Ok(names)
 }
 
+/// Reads at most the first 4 KiB of a regular file (never following symlinks) to verify it carries `OURS`.
 fn is_ours(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|b| String::from_utf8_lossy(&b).contains(OURS))
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut head = Vec::with_capacity(512);
+    f.take(4096).read_to_end(&mut head).is_ok() && String::from_utf8_lossy(&head).contains(OURS)
 }
 
-/// Writes a page, but never over one that someone else made.
-fn put(path: &Path, page: &str) -> Result<(), String> {
-    if path.exists() && !is_ours(path) {
-        return Err(format!("{} is not a page of newscrawler, so it was left alone. Choose another folder.", path.display()));
+/// Writes `content` to `path` atomically via a sibling temp file, never following symlinks.
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{:016x}.new", u64::from_ne_bytes(crate::login::random())));
+    let tmp = PathBuf::from(tmp);
+    let saved = std::fs::File::create_new(&tmp).and_then(|mut f| f.write_all(content.as_bytes())).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(told(path, &e));
     }
-    std::fs::write(path, page).map_err(|e| told(path, &e))
+    Ok(())
+}
+
+/// Writes a page atomically, refusing symlinks, folders, or pages that someone else made.
+fn put(path: &Path, page: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if !m.is_file() => {
+            return Err(format!("{} is a link or folder, so it was left alone. Choose another folder.", path.display()));
+        }
+        Ok(_) if !is_ours(path) => {
+            return Err(format!("{} is not a page of newscrawler, so it was left alone. Choose another folder.", path.display()));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(told(path, &e)),
+    }
+    write_atomic(path, page)
 }
 
 /// Makes sure that `dir` can take the website, before the minutes that a report takes.
 pub fn prepare(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| told(dir, &e))?;
     let first = dir.join("index.html");
-    if first.exists() && !is_ours(&first) { put(&first, "") } else { Ok(()) }
+    match std::fs::symlink_metadata(&first) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(m) if !m.is_file() => Err(format!("{} is a link or folder, so it was left alone. Choose another folder.", first.display())),
+        Ok(_) if !is_ours(&first) => Err(format!("{} is not a page of newscrawler, so it was left alone. Choose another folder.", first.display())),
+        Ok(_) => Ok(()),
+        Err(e) => Err(told(&first, &e)),
+    }
 }
 
 /// Makes all pages anew from the reports in `dir`, and gives back the first page's path.
@@ -361,7 +410,12 @@ pub fn build(dir: &Path) -> Result<PathBuf, String> {
 /// Adds a report to the website, and gives back the path of its page.
 pub fn add(dir: &Path, name: &str, md: &str) -> Result<PathBuf, String> {
     let path = dir.join(format!("{name}.md"));
-    std::fs::write(&path, md).map_err(|e| told(&path, &e))?;
+    if let Ok(m) = std::fs::symlink_metadata(&path)
+        && !m.is_file()
+    {
+        return Err(format!("{} is a link or folder, so it was left alone.", path.display()));
+    }
+    write_atomic(&path, md)?;
     build(dir)?;
     Ok(dir.join(format!("{name}.html")))
 }

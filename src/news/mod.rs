@@ -65,14 +65,20 @@ fn span_of(w: &Wish, usual: &str, tz: &TimeZone, now: Timestamp) -> Result<Span,
 const TODAY_USUAL: &str = "24h";
 const TOPIC_USUAL: &str = "7d";
 
-/// What is wrong with a wish, before anything is fetched.
+/// What is wrong with a wish or config.toml, before anything is fetched or created.
 pub fn check(w: &Wish) -> Result<(), String> {
-    span_of(w, TOPIC_USUAL, &TimeZone::system(), Timestamp::now()).map(|_| ())
+    span_of(w, TOPIC_USUAL, &TimeZone::system(), Timestamp::now())?;
+    settings::load(w.llm, w.llm_command.as_deref())?;
+    Ok(())
 }
 
 /// The name of a report on the website: the day, or the topic with its time frame.
 pub fn name_of(w: &Wish) -> Result<String, String> {
-    let (tz, now) = (TimeZone::system(), Timestamp::now());
+    name_at(w, Timestamp::now())
+}
+
+pub fn name_at(w: &Wish, now: Timestamp) -> Result<String, String> {
+    let tz = TimeZone::system();
     if w.topic.is_empty() {
         return Ok(day(now, &tz));
     }
@@ -108,7 +114,8 @@ fn list(of: Value) -> Value {
 }
 
 /// Reads the articles at `places`. The answer has a text for each of `all` that was read.
-async fn read_articles(tools: &Tools, all: &mut [Article], places: &[usize]) -> Vec<Option<String>> {
+/// When `prefer_page_date` is true, the page's own publication metadata overrides a search/archive date.
+async fn read_articles(tools: &Tools, all: &mut [Article], places: &[usize], prefer_page_date: bool) -> Vec<Option<String>> {
     eprintln!("Reading {} articles...", places.len());
     let wanted: Vec<&Article> = places.iter().map(|&i| &all[i]).collect();
     let mut texts = vec![None; all.len()];
@@ -116,7 +123,7 @@ async fn read_articles(tools: &Tools, all: &mut [Article], places: &[usize]) -> 
     for (&i, r) in places.iter().zip(read) {
         let Some(r) = r else { continue };
         texts[i] = Some(r.text);
-        all[i].at = all[i].at.or(r.at);
+        all[i].at = if prefer_page_date { r.at.or(all[i].at) } else { all[i].at.or(r.at) };
     }
     texts
 }
@@ -146,6 +153,8 @@ struct Story {
 const STORIES_USUAL: u64 = 5;
 const READ_PER_STORY: usize = 3;
 const LINKS_PER_STORY: usize = 6;
+/// The most headlines sent to the LLM in `today`, so large feeds or long `--last` stay within context limits.
+const TODAY_HEADLINES_MAX: usize = 800;
 
 fn stories_in(v: &Value, all: &[Article], sections: &[String], limit: usize) -> Vec<Story> {
     let mut left = vec![limit; sections.len()];
@@ -170,7 +179,11 @@ fn stories_in(v: &Value, all: &[Article], sections: &[String], limit: usize) -> 
 
 /// The important news of the last hours, as a report.
 pub async fn today(tools: &Tools, w: &Wish) -> Result<String, String> {
-    let (tz, now) = (TimeZone::system(), Timestamp::now());
+    today_at(tools, w, Timestamp::now()).await
+}
+
+pub async fn today_at(tools: &Tools, w: &Wish, now: Timestamp) -> Result<String, String> {
+    let tz = TimeZone::system();
     let span = span_of(w, TODAY_USUAL, &tz, now)?;
     let sources = sources::load(&w.sources)?;
     let writer = Writer::new(&settings::load(w.llm, w.llm_command.as_deref())?, &w.model);
@@ -186,7 +199,8 @@ pub async fn today(tools: &Tools, w: &Wish) -> Result<String, String> {
         return Err("Not one of the news feeds could be read.".into());
     }
     let mut all = each_article_once(found);
-    all.retain(|a| a.at.is_none_or(|t| span.holds(t)));
+    // Allow 5 minutes of forward clock skew from publishers' feed timestamps.
+    all.retain(|a| a.at.is_none_or(|t| span.from <= t && t.as_second() <= span.to.as_second() + 300));
     if all.is_empty() {
         return Err("The news feeds have nothing from this time frame. Try a longer --last.".into());
     }
@@ -197,6 +211,11 @@ pub async fn today(tools: &Tools, w: &Wish) -> Result<String, String> {
         let about = format!("The newest of {} articles in {answered} feeds.{gaps}", all.len());
         return Ok(headlines::of_today(&all, &sections, w.limit, &span.label(&tz), &about, &tz));
     };
+    let total_found = all.len();
+    if all.len() > TODAY_HEADLINES_MAX {
+        all.sort_by_key(|a| std::cmp::Reverse(a.at));
+        all.truncate(TODAY_HEADLINES_MAX);
+    }
     let limit = w.limit.unwrap_or(STORIES_USUAL).clamp(1, 20) as usize;
     eprintln!("Choosing from {} headlines...", all.len());
     let task = format!(
@@ -215,7 +234,7 @@ put each event into one section only, the one it fits best. Start with the most 
     }
 
     let places: Vec<usize> = stories.iter().flat_map(|s| s.articles.iter().copied()).collect();
-    let mut texts = read_articles(tools, &mut all, &places).await;
+    let mut texts = read_articles(tools, &mut all, &places, false).await;
     // Some can't be read, so all were tried. A few are enough for a summary.
     for s in &stories {
         s.articles.iter().filter(|&&i| texts[i].is_some()).skip(READ_PER_STORY).copied().collect::<Vec<_>>().into_iter().for_each(|i| texts[i] = None);
@@ -235,7 +254,7 @@ overview of the day in 2 to 4 sentences. {FACTS} {UNTRUSTED}"
     let story = object(json!({"story": {"type": "integer"}, "headline": {"type": "string"}, "summary": {"type": "string"}}));
     let written = writer.ask(&task, &material, &object(json!({"overview": {"type": "string"}, "stories": list(story)}))).await?;
 
-    let mut out = format!("# News, {}\n\n*Chosen from {} articles in {answered} feeds.{gaps}*\n\n", span.label(&tz), all.len());
+    let mut out = format!("# News, {}\n\n*Chosen from {total_found} articles in {answered} feeds.{gaps}*\n\n", span.label(&tz));
     let _ = write!(out, "{}\n\n", paragraphs(text(&written, "overview")));
     let mut section = "";
     for (k, s) in stories.iter().enumerate() {
@@ -248,7 +267,12 @@ overview of the day in 2 to 4 sentences. {FACTS} {UNTRUSTED}"
             Some(v) => (text(v, "headline"), text(v, "summary")),
             None => (s.headline.as_str(), all[s.articles[0]].teaser.as_str()),
         };
-        let _ = write!(out, "### {}\n\n{}\n\n{}\n", line(headline), paragraphs(summary), links(&all, &texts, &s.articles, &tz));
+        let heading = [headline, s.headline.as_str(), all[s.articles[0]].title.as_str()]
+            .into_iter()
+            .map(line)
+            .find(|h| !h.is_empty())
+            .unwrap_or_else(|| format!("Story {}", k + 1));
+        let _ = write!(out, "### {heading}\n\n{}\n\n{}\n", paragraphs(summary), links(&all, &texts, &s.articles, &tz));
     }
     Ok(out)
 }
@@ -347,7 +371,11 @@ async fn find_by_words(tools: &Tools, sources: &[Source], archive: &Archive<'_>,
 
 /// What happened about a topic in a time frame, as a report.
 pub async fn topic(tools: &Tools, w: &Wish) -> Result<String, String> {
-    let (tz, now) = (TimeZone::system(), Timestamp::now());
+    topic_at(tools, w, Timestamp::now()).await
+}
+
+pub async fn topic_at(tools: &Tools, w: &Wish, now: Timestamp) -> Result<String, String> {
+    let tz = TimeZone::system();
     let span = span_of(w, TOPIC_USUAL, &tz, now)?;
     let limit = w.limit.unwrap_or(READ_USUAL).clamp(1, 60) as usize;
     let sources = sources::load(&w.sources)?;
@@ -399,7 +427,7 @@ frame. Put the most important first, from the most reliable and informative sour
     }
     relevant.extend(to_read.iter().filter(|i| !relevant.contains(i)).copied().collect::<Vec<_>>());
 
-    let mut texts = read_articles(tools, &mut all, &to_read).await;
+    let mut texts = read_articles(tools, &mut all, &to_read, true).await;
     // The page knows better than the search when it was published.
     let from_then = |i: &usize| all[*i].at.is_none_or(|t| near(&span, t));
     to_read.retain(from_then);

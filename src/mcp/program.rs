@@ -24,21 +24,27 @@ const FILE_MAX: u64 = 50 << 20;
 
 const ELSEWHERE: &str = "and FIRECRAWL_API_URL is set to something else. Unset it to use this tool";
 const TURNED_OFF: &str = "and FIRECRAWL_CLOUD is set so that nothing is sent there. Unset it, or set it to auto, to use this tool";
+const SEARCH_ONLY: &str = "and FIRECRAWL_CLOUD is set to search, so only search tools are sent there. Unset it, or set it to auto, to use this tool";
+const NEEDS_ACCOUNT: &str = "which needs an account: run `newscrawler login` or set FIRECRAWL_API_KEY";
 
-/// What the Cloud is to `newscrawler mcp`, and why when it is `Off`.
-fn cloud_for_tools(cloud: &Cloud) -> (Reach, &'static str) {
+/// What the Cloud is to `newscrawler mcp`, and why when it is not fully open.
+pub(super) fn cloud_for_tools(cloud: &Cloud) -> (Reach, &'static str) {
     let who = cloud.signed_in();
     if Url::parse(&who.base).ok().and_then(|u| u.host_str().map(|h| h == "api.firecrawl.dev")) != Some(true) {
         return (Reach::Off, ELSEWHERE);
     }
     match (who.on, who.search) {
         (true, _) if !who.key.is_empty() => (Reach::Account, ""),
-        (true, _) | (_, true) => (Reach::Open, ""),
+        (true, _) => (Reach::Open, NEEDS_ACCOUNT),
+        (false, true) => (Reach::Open, SEARCH_ONLY),
         _ => (Reach::Off, TURNED_OFF),
     }
 }
 
-struct ForTools(Arc<Desk>);
+struct ForTools {
+    desk: Arc<Desk>,
+    public_only: bool,
+}
 
 fn failed(code: &str, error: impl Into<String>) -> Reply {
     fault_reply(&Fault::new(code, error))
@@ -46,11 +52,11 @@ fn failed(code: &str, error: impl Into<String>) -> Reply {
 
 impl Host for ForTools {
     async fn call(&self, r: Request) -> Reply {
-        self.0.answer(&r).await
+        self.desk.answer(&r).await
     }
 
     async fn hosted(&self, message: String) -> Reply {
-        let cloud = &self.0.cloud;
+        let cloud = &self.desk.cloud;
         let call = CloudCall {
             method: Method::POST,
             target: String::new(),
@@ -68,11 +74,14 @@ impl Host for ForTools {
     }
 
     async fn parse(&self, path: &str, content_type: &str, options: &str) -> Reply {
-        parse_file(&self.0, path, content_type, options).await.unwrap_or_else(|r| r)
+        if self.public_only {
+            return failed("BLOCKED_TARGET", "Reading local files is disabled when newscrawler mcp runs with --public-only.");
+        }
+        parse_file(&self.desk, path, content_type, options).await.unwrap_or_else(|r| r)
     }
 
     async fn is_private(&self, url: &str) -> bool {
-        is_private_url(self.0.tools.web.names(), url).await
+        is_private_url(self.desk.tools.web.names(), url).await
     }
 }
 
@@ -101,21 +110,29 @@ fn text_page(text: String, blank: Page, spec: &ScrapeSpec) -> Scraped {
     Scraped::Page(Box::new(p))
 }
 
-/// The bytes of a file that is not too large.
-fn read_file(path: &str) -> Result<Vec<u8>, Reply> {
+/// The bytes of a file that is not too large. Opens once and bounds the read to avoid TOCTOU
+/// and unbounded reads from pseudo-files (e.g. `/proc`).
+pub(super) fn read_file(path: &str) -> Result<Vec<u8>, Reply> {
+    use std::io::Read;
     let cannot = |e: std::io::Error| failed("BAD_REQUEST", format!("cannot read {path}: {}", why(&e)));
-    let stat = std::fs::metadata(path).map_err(cannot)?;
+    let file = std::fs::File::open(path).map_err(cannot)?;
+    let stat = file.metadata().map_err(cannot)?;
     if !stat.is_file() {
         return Err(failed("BAD_REQUEST", format!("{path} is not a file")));
     }
     if stat.len() > FILE_MAX {
         return Err(failed("PAYLOAD_TOO_LARGE", format!("{path} has more than {} MB", FILE_MAX >> 20)));
     }
-    std::fs::read(path).map_err(cannot)
+    let mut bytes = Vec::with_capacity((stat.len() as usize).min(1 << 20));
+    file.take(FILE_MAX + 1).read_to_end(&mut bytes).map_err(cannot)?;
+    if bytes.len() as u64 > FILE_MAX {
+        return Err(failed("PAYLOAD_TOO_LARGE", format!("{path} has more than {} MB", FILE_MAX >> 20)));
+    }
+    Ok(bytes)
 }
 
 /// Reads a document on this machine, as a scrape reads one from the web.
-async fn parse_file(d: &Desk, path: &str, content_type: &str, options: &str) -> Result<Reply, Reply> {
+pub(super) async fn parse_file(d: &Desk, path: &str, content_type: &str, options: &str) -> Result<Reply, Reply> {
     let Ok(v) = serde_json::from_str::<Value>(options) else { return Err(failed("BAD_REQUEST", "The options must be JSON.")) };
     let Value::Object(members) = v else { return Err(failed("BAD_REQUEST", "The options must be a JSON object.")) };
     // The options are a scrape's, so they are read as one's, for an address that stands for the file.
@@ -151,11 +168,12 @@ async fn parse_file(d: &Desk, path: &str, content_type: &str, options: &str) -> 
 }
 
 /// `newscrawler mcp`. `max_bytes` 0 means answers of any size.
-pub async fn cmd_mcp(tools: Tools, cloud: Arc<Cloud>, max_bytes: usize) -> u8 {
+pub async fn cmd_mcp(tools: Tools, cloud: Arc<Cloud>, max_bytes: usize, public_only: bool) -> u8 {
     let (reach, no_cloud) = cloud_for_tools(&cloud);
     if no_cloud == ELSEWHERE {
         eprintln!("newscrawler mcp: FIRECRAWL_API_URL is not Firecrawl Cloud, so only the tools that run on this machine are listed");
     }
     let options = ServeOptions { version: VERSION.into(), max_bytes, cloud: reach, no_cloud: no_cloud.into() };
-    Session::new(ForTools(Desk::new(tools, cloud, Gate::default())), options).serve(tokio::io::stdin(), tokio::io::stdout()).await
+    let host = ForTools { desk: Desk::new(tools, cloud, Gate::default()), public_only };
+    Session::new(host, options).serve(tokio::io::stdin(), tokio::io::stdout()).await
 }

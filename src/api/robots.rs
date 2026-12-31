@@ -27,17 +27,25 @@ fn our_name(agent: &str) -> bool {
 
 const DELAY_MAX_MS: u64 = 30_000;
 
-/// Seconds, perhaps with a fraction, as milliseconds.
-fn delay_of(text: &str) -> u64 {
-    let s: f64 = text.trim().parse().unwrap_or(0.0);
-    ((s * 1000.0) as u64).min(DELAY_MAX_MS)
+/// Seconds, perhaps with a fraction, as milliseconds. `None` when not a valid non-negative number.
+fn delay_of(text: &str) -> Option<u64> {
+    let s: f64 = text.trim().parse().ok()?;
+    if s.is_nan() || s < 0.0 {
+        return None;
+    }
+    Some(((s * 1000.0) as u64).min(DELAY_MAX_MS))
 }
 
 impl Rules {
     fn add(&mut self, key: &str, rule: &str) {
         match key {
-            "crawl-delay" => self.delay_ms = delay_of(rule),
-            "allow" => self.allow.push(rule.to_owned()),
+            "crawl-delay" => {
+                if let Some(ms) = delay_of(rule) {
+                    self.delay_ms = ms;
+                }
+            }
+            "allow" if !rule.is_empty() => self.allow.push(rule.to_owned()),
+            "allow" => {}
             _ if rule.is_empty() => {}
             _ => self.disallow.push(rule.to_owned()),
         }
@@ -103,20 +111,48 @@ fn robots_line(raw: &str) -> (String, &str) {
     (line[..end].to_lowercase(), rest.strip_prefix(':').unwrap_or(rest).trim_matches(is_blank))
 }
 
+/// Splits on `\r\n`, `\n`, or `\r` without producing spurious empty lines for CRLF.
+fn robots_lines(body: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let b = body.as_bytes();
+    let (mut start, mut i) = (0, 0);
+    while i < b.len() {
+        if b[i] == b'\n' || b[i] == b'\r' {
+            lines.push(&body[start..i]);
+            if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < b.len() {
+        lines.push(&body[start..]);
+    }
+    lines
+}
+
 pub fn parse_robots(text: &str) -> Robots {
     let (mut star, mut ours, mut kin) = (Rules::default(), Rules::default(), Rules::default());
     let mut sitemaps = Vec::new();
     let mut have_ours = false;
     // A file that names no crawler is for all of them, as Local reads it.
     let mut agents = vec!["*".to_owned()];
-    let (mut named, mut in_rules) = (false, false);
+    let (mut named, mut in_rules, mut saw_delay) = (false, false, false);
     let mut body = text.strip_prefix('\u{feff}').unwrap_or(text);
     if body.len() > ROBOTS_MAX {
         // Whole lines only: half a rule can forbid far more than the rule did.
         body = &body[..body.floor_char_boundary(ROBOTS_MAX)];
         body = &body[..body.rfind(['\n', '\r']).unwrap_or(0)];
     }
-    for raw in body.split(['\n', '\r']) {
+    for raw in robots_lines(body) {
+        if raw.trim_matches(is_blank).is_empty() {
+            // A blank line ends a Crawl-delay-only group so it does not merge into the next User-agent block.
+            if saw_delay {
+                in_rules = true;
+            }
+            continue;
+        }
         let (key, val) = robots_line(raw);
         match key.as_str() {
             "sitemap" => sitemaps.push(val.to_owned()),
@@ -130,14 +166,17 @@ pub fn parse_robots(text: &str) -> Robots {
                     agents.clear();
                     in_rules = false;
                 }
+                saw_delay = false;
                 let agent = val.to_lowercase();
                 have_ours |= our_name(&agent);
                 agents.push(agent);
             }
             "allow" | "disallow" | "crawl-delay" => {
-                // A Crawl-delay among User-agent lines does not end the list of agents.
+                // A Crawl-delay directly between User-agent lines does not end the list of agents,
+                // while a blank line after it does.
                 let pace = key == "crawl-delay";
                 in_rules |= !pace;
+                saw_delay |= pace;
                 let val = if pace { val.to_owned() } else { rule_form(val) };
                 for a in &agents {
                     if our_name(a) {

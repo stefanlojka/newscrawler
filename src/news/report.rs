@@ -8,12 +8,13 @@ use jiff::tz::TimeZone;
 use regex::Regex;
 use std::sync::LazyLock;
 
-static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+").expect("a valid pattern"));
+static ADDRESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?P<pre>^|[^a-z0-9+.-])(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)\S+").expect("a valid pattern"));
 
 /// Text on one line, in which nothing is a link, an image or HTML.
 pub fn line(s: &str) -> String {
     let mut out = String::new();
-    for c in ADDRESS.replace_all(&one_line(s), "").chars() {
+    for c in ADDRESS.replace_all(&one_line(s), "$pre").chars() {
         if matches!(c, '[' | ']' | '<' | '>' | '\\') {
             out.push('\\');
         }
@@ -24,7 +25,7 @@ pub fn line(s: &str) -> String {
 
 /// The same for text of several paragraphs. None of them starts a heading.
 pub fn paragraphs(s: &str) -> String {
-    s.lines().map(|l| line(l.trim_start().trim_start_matches('#'))).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n\n")
+    s.lines().map(|l| line(l).trim_start_matches(|c: char| c == '#' || c.is_whitespace()).to_owned()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 fn target(url: &str) -> String {

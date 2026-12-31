@@ -4,6 +4,7 @@ use super::crawl::{BatchSpec, Crawl, CrawlSpec, MapSpec, SitemapUse};
 use super::scope::{clip, invalid_url, page_url};
 use super::*;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -73,9 +74,11 @@ pub enum JobCall {
     },
     Errors {
         id: String,
+        path: String,
     },
     Cancel {
         id: String,
+        path: String,
     },
     Active,
 }
@@ -97,7 +100,8 @@ fn route(c: &Config, r: &Request) -> Read<Call> {
         if r.method == want { Ok(()) } else { Err(wrong_method(path, want)) }
     };
     match path {
-        "/health" | "/" if r.method == "GET" => {
+        "/health" | "/" => {
+            must("GET")?;
             let mut f = Fields::default();
             f.text("status", "ok");
             f.text("engine", &c.engine);
@@ -129,13 +133,15 @@ fn route(c: &Config, r: &Request) -> Read<Call> {
     }
     for base in ["/v2/crawl", "/v2/batch/scrape"] {
         let Some(rest) = path.strip_prefix(base).and_then(|p| p.strip_prefix('/')) else { continue };
-        if base == "/v2/crawl" && (rest == "active" || rest == "ongoing") && r.method == "GET" {
+        if base == "/v2/crawl" && (rest == "active" || rest == "ongoing") {
+            must("GET")?;
             return Ok(Call::Job(JobCall::Active));
         }
         let (id, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let id = id.to_owned();
-        if tail == "/errors" && r.method == "GET" {
-            return Ok(Call::Job(JobCall::Errors { id }));
+        if tail == "/errors" {
+            must("GET")?;
+            return Ok(Call::Job(JobCall::Errors { id, path: base.into() }));
         }
         if !tail.is_empty() || id == "params-preview" {
             return Ok(Call::Forward);
@@ -148,7 +154,7 @@ fn route(c: &Config, r: &Request) -> Read<Call> {
                 skip: query_number(&r.query, "skip", 0)?,
                 limit: query_number(&r.query, "limit", usize::MAX)?,
             })),
-            "DELETE" => Ok(Call::Job(JobCall::Cancel { id })),
+            "DELETE" => Ok(Call::Job(JobCall::Cancel { id, path: base.into() })),
             _ => Err(wrong_method(path, "GET or DELETE")),
         };
     }
@@ -238,8 +244,9 @@ fn harmless(name: &str, v: &Value) -> bool {
         ("fastMode" | "blockAds" | "maxAge" | "storeInCache", _) => true,
         ("removeBase64Images" | "samePageLinks", _) => v.as_bool().unwrap_or(false),
         ("waitFor" | "minAge", _) => v.as_f64() == Some(0.0),
-        ("proxy" | "timeoutBehavior", _) => matches!(v.as_str(), Some("auto" | "basic" | "fail")),
-        ("parsers", _) => v.as_array().is_some_and(|l| !l.is_empty()),
+        ("proxy", _) => matches!(v.as_str(), Some("auto" | "basic")),
+        ("timeoutBehavior", _) => matches!(v.as_str(), Some("fail")),
+        ("parsers", _) => v.as_array().is_some_and(|l| !l.is_empty() && l.iter().all(Value::is_string)),
         (_, Value::Array(l)) => l.is_empty(),
         (_, Value::Object(o)) => o.is_empty(),
         _ => v.as_bool() == Some(false),
@@ -260,20 +267,23 @@ pub(super) fn scrape_spec(v: &Object, support: &Support, own: &[&str]) -> Read<S
     read_formats(&mut s, v, support)?;
     let mut ignored = Vec::new();
     for (name, value) in v {
-        if own.contains(&name.as_str()) || harmless(name, value) {
+        if own.contains(&name.as_str()) || value.is_null() {
             continue;
         }
-        if !support.options.contains(name) {
+        if support.options.contains(name) {
+            match name.as_str() {
+                "includeTags" => s.include_tags = texts(v, name)?,
+                "excludeTags" => s.exclude_tags = texts(v, name)?,
+                "samePageLinks" => s.same_page_links = flag(v, name, true)?,
+                "waitFor" => s.wait_for_ms = number(v, name, 0)?,
+                "headers" => s.headers = read_headers(value)?,
+                _ if !harmless(name, value) => s.other.push((name.clone(), value.to_string())),
+                _ => {}
+            }
+            continue;
+        }
+        if !harmless(name, value) {
             ignored.push(clip(name));
-            continue;
-        }
-        match name.as_str() {
-            "includeTags" => s.include_tags = texts(v, name)?,
-            "excludeTags" => s.exclude_tags = texts(v, name)?,
-            "samePageLinks" => s.same_page_links = flag(v, name, true)?,
-            "waitFor" => s.wait_for_ms = number(v, name, 0)?,
-            "headers" => s.headers = read_headers(value)?,
-            _ => s.other.push((name.clone(), value.to_string())),
         }
     }
     if !ignored.is_empty() {
@@ -314,6 +324,7 @@ fn read_formats(s: &mut ScrapeSpec, v: &Object, support: &Support) -> Read<()> {
     let list = list.as_array().ok_or_else(|| bad("'formats' must be a list."))?;
     let mut known: Vec<Format> = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_seen = HashSet::new();
     for x in list {
         let mut f = match (x.as_str(), x.get("type").and_then(Value::as_str)) {
             (Some(name), _) => Format::named(name),
@@ -328,7 +339,7 @@ fn read_formats(s: &mut ScrapeSpec, v: &Object, support: &Support) -> Read<()> {
         }
         if !support.formats.contains(&f.name) {
             let n = clip(&f.name);
-            if !skipped.contains(&n) {
+            if skipped_seen.insert(n.clone()) {
                 skipped.push(n);
             }
         } else if !known.iter().any(|k| k.name == f.name) {
@@ -365,13 +376,28 @@ const CRAWL_OWN: &[&str] = &[
     "ignoreQueryParameters",
     "maxConcurrency",
     "delay",
+];
+
+const MAP_OWN: &[&str] = &[
+    "url",
+    "origin",
+    "integration",
+    "zeroDataRetention",
+    "limit",
+    "includePaths",
+    "excludePaths",
+    "regexOnFullURL",
+    "sitemap",
+    "ignoreQueryParameters",
     "search",
     "includeSubdomains",
 ];
 
+const LIMIT_MAX: usize = 100_000;
+
 /// A warning about options of a crawl or map that have no effect here.
-fn unread(v: &Object) -> Vec<String> {
-    let ignored: Vec<String> = v.iter().filter(|(n, x)| !CRAWL_OWN.contains(&n.as_str()) && !harmless(n, x)).map(|(n, _)| clip(n)).collect();
+fn unread(v: &Object, own: &[&str]) -> Vec<String> {
+    let ignored: Vec<String> = v.iter().filter(|(n, x)| !own.contains(&n.as_str()) && !harmless(n, x)).map(|(n, _)| clip(n)).collect();
     if ignored.is_empty() { vec![] } else { vec![ignored_warning(&ignored)] }
 }
 
@@ -392,11 +418,11 @@ fn read_crawl(c: &Config, r: &Request, v: &Object) -> Read<Call> {
         Some(Value::Object(o)) => scrape_spec(o, &c.support, SCRAPE_OWN)?,
         Some(_) => return Err(bad("'scrapeOptions' must be an object.")),
     };
-    let mut warnings = unread(v);
+    let mut warnings = unread(v, CRAWL_OWN);
     warnings.append(&mut page.warnings);
     let spec = CrawlSpec {
         url: url.to_owned(),
-        limit: count(v, "limit", 100)?,
+        limit: count(v, "limit", 100)?.min(LIMIT_MAX),
         max_depth: count(v, "maxDiscoveryDepth", count(v, "maxDepth", usize::MAX)?)?,
         include_paths: texts(v, "includePaths")?,
         exclude_paths: texts(v, "excludePaths")?,
@@ -412,7 +438,8 @@ fn read_crawl(c: &Config, r: &Request, v: &Object) -> Read<Call> {
         page,
     };
     let crawl = Box::new(Crawl::new(spec)?);
-    Ok(Call::Job(JobCall::Start { crawl, path: "/v2/crawl".into(), host: r.host.clone(), target: url.to_owned(), invalid: vec![], warnings }))
+    let target = crawl.start().to_owned();
+    Ok(Call::Job(JobCall::Start { crawl, path: "/v2/crawl".into(), host: r.host.clone(), target, invalid: vec![], warnings }))
 }
 
 fn read_batch(c: &Config, r: &Request, v: &Object) -> Read<Call> {
@@ -420,29 +447,39 @@ fn read_batch(c: &Config, r: &Request, v: &Object) -> Read<Call> {
     if asked.is_empty() {
         return Err(bad("The 'urls' field needs at least one URL."));
     }
+    if asked.len() > LIMIT_MAX {
+        return Err(bad(format!("A batch takes at most {LIMIT_MAX} URLs.")));
+    }
     let mut urls = Vec::new();
     let mut invalid = Vec::new();
+    let mut first_bad: Option<&str> = None;
     for u in &asked {
         match page_url(u) {
             Ok(good) => urls.push(good),
-            Err(_) => invalid.push(u.clone()),
+            Err(_) => {
+                first_bad.get_or_insert(u);
+                invalid.push(without_login(u));
+            }
         }
     }
-    if !invalid.is_empty() && (!flag(v, "ignoreInvalidURLs", true)? || urls.is_empty()) {
-        return Err(invalid_url(&invalid[0]));
+    if let Some(bad_url) = first_bad
+        && (!flag(v, "ignoreInvalidURLs", true)? || urls.is_empty())
+    {
+        return Err(invalid_url(bad_url));
     }
     let mut page = scrape_spec(v, &c.support, BATCH_OWN)?;
     let warnings = std::mem::take(&mut page.warnings);
+    let target = urls[0].clone();
     let crawl = Box::new(Crawl::batch(BatchSpec { urls, concurrency: count(v, "maxConcurrency", 16)?, page }));
-    Ok(Call::Job(JobCall::Start { crawl, path: "/v2/batch/scrape".into(), host: r.host.clone(), target: asked[0].clone(), invalid, warnings }))
+    Ok(Call::Job(JobCall::Start { crawl, path: "/v2/batch/scrape".into(), host: r.host.clone(), target, invalid, warnings }))
 }
 
 fn read_map(v: &Object) -> Read<Call> {
-    let warnings = unread(v);
+    let warnings = unread(v, MAP_OWN);
     let search = if member(v, "search").is_some() { text_member(v, "search")?.to_owned() } else { String::new() };
     let spec = MapSpec {
         url: text_member(v, "url")?.to_owned(),
-        limit: count(v, "limit", 5000)?.min(100_000),
+        limit: count(v, "limit", 5000)?.min(LIMIT_MAX),
         search: search.clone(),
         subdomains: flag(v, "includeSubdomains", true)?,
         sitemap: sitemap_use(v)?,

@@ -1188,3 +1188,51 @@ fn lines_of_code_stay_as_they_are_and_a_fence_is_longer_than_any_inside() {
     assert_eq!(fenced("<pre>```js\nx\n```</pre>"), "````\n```js\nx\n```\n````");
     assert_eq!(fenced("<p>a</p><pre> \n </pre><p>b</p>"), "a\n\nb");
 }
+
+#[test]
+fn script_string_splitting_does_not_close_script_tag() {
+    let html = r#"<script>var s = "</script" + ">"; var h = "<p>Injected</p>";</script><main><p>Real</p></main>"#;
+    assert_eq!(to_markdown(html, "https://e.com/", true).markdown, "Real");
+}
+
+#[test]
+fn page_engine_edge_cases_emphasis_code_math_clean_jsonld_comments_and_selectors() {
+    // 1. Angle-bracket escape does not corrupt emphasis markers inserted after `<`.
+    assert_eq!(paragraph("x<b>:&lt;a</b>&gt;"), "x:\\<**a**>");
+    // 2. Trailing backslash settled by `put_before` does not split nested closing emphasis.
+    assert_eq!(paragraph("<del><b>a\\&#x3000;</b></del>"), "~~**a\\\\**~~\u{3000}");
+    // 3. Code language label ignores element children and decodes entities.
+    let code_elem = "<main><pre><span class='lang'><br></span><div>copy</div><code>let a = 1;</code></pre></main>";
+    assert_eq!(to_markdown(code_elem, "https://e.com/", true).markdown, "```\nlet a = 1;\n```");
+    // 4. MathML text nodes decode HTML entities and handle even backslash runs before $ and |.
+    assert_eq!(main_md("<math><mi>&alpha;</mi><mo>&lt;</mo><mn>1</mn></math>"), "$α\\lt 1$");
+    assert_eq!(main_md("<math alttext='a\\\\$b'></math>"), "$a\\\\\\$b$");
+    // 5. clean.rs matches markdown.rs for role="main" and includeTags inside <main>.
+    let role_main = "<body><div role='main'><div class='header'><h2>Part</h2></div><p>Text.</p></div></body>";
+    let p_role = convert(role_main, "https://e.com/", &Conversion { main_only: true, html: true, ..Conversion::default() });
+    assert!(p_role.markdown.contains("## Part") && p_role.html.contains("<h2>Part</h2>"), "html={}", p_role.html);
+    let inc_main = "<main><div class='post'><header><h2>Title</h2></header><p>Body</p></div></main>";
+    let p_inc =
+        convert(inc_main, "https://e.com/", &Conversion { main_only: true, html: true, include: read_selectors(&[".post"]).unwrap(), ..Conversion::default() });
+    assert!(p_inc.markdown.contains("## Title") && p_inc.html.contains("<h2>Title</h2>"), "html={}", p_inc.html);
+    // 6. Uppercase JSON-LD script type is recognized.
+    let ld = "<head><script type='application/LD+JSON'>{\"@type\":\"Article\",\"headline\":\"Hi\"}</script></head><main><p>x</p></main>";
+    let p_ld = to_markdown(ld, "https://e.com/", true);
+    assert!(p_ld.metadata.object().contains("jsonLd"), "{}", p_ld.metadata.object());
+    // 7. Abrupt empty HTML5 comment `<!--->` closes immediately.
+    assert_eq!(main_md("<!---><p>Hello</p>"), "Hello");
+    // 8. Numeric refs &#160; / &#173; normalize like &nbsp; / &shy;.
+    assert_eq!(main_md("a&#160;b soft&#173;ly"), "a b softly");
+    // 9. includeTags skips <template> containers.
+    let tmpl = "<main><template><p class='item'>Hidden</p></template><p class='item'>Real</p></main>";
+    let p_tmpl = convert(tmpl, "https://e.com/", &Conversion { main_only: true, include: read_selectors(&[".item"]).unwrap(), ..Conversion::default() });
+    assert_eq!(p_tmpl.markdown, "Real");
+    // 10. Selector edge cases: escaped \0 is not wildcard, escaped quotes and uppercase S work, `2n 1` rejected.
+    let t = read_page(b"<div title='a\"b'>x</div>", false);
+    assert!(select(b"<div title='a\"b'>x</div>", &t, &sel(&["\\0"])).iter().all(|&m| !m));
+    assert!(select(b"<div title='a\"b'>x</div>", &t, &sel(&["[title=\"a\\\"b\" S]"])).iter().any(|&m| m));
+    assert!(read_selectors(&[":nth-child(2n 1)"]).is_err());
+    // 11. Leading-whitespace hash links excluded in LinkUse::List; uppercase COOKIE-BANNER dropped.
+    assert!(listed("<a href=' #top'>top</a>").is_empty());
+    assert_eq!(main_md("<div class='COOKIE-BANNER'>Accept</div><p>Article</p>"), "Article");
+}

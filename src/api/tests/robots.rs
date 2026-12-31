@@ -101,6 +101,31 @@ fn crawl_delay_ours_before_everybodys_capped_and_nonsense_is_none() {
     }
     assert!(parse_robots("User-agent: *\nCrawl-delay: 1e999\n").delay_ms <= 30_000);
     assert_eq!(parse_robots("User-agent: other\nCrawl-delay: 5\n").delay_ms, 0);
+    // An invalid later Crawl-delay does not wipe out an earlier valid one.
+    assert_eq!(parse_robots("User-agent: *\nCrawl-delay: 5\nCrawl-delay: nonsense\n").delay_ms, 5000);
+}
+
+#[test]
+fn crawl_delay_groups_separated_by_blank_line_do_not_merge() {
+    // Common real-world pattern: * has only Crawl-delay, followed by a blank line and another bot's Disallow: /
+    let r = parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: BadBot\nDisallow: /\n");
+    assert_eq!(r.delay_ms, 5000);
+    assert!(robots_allowed(&r, "/"));
+
+    // Same with CRLF line endings.
+    let r_crlf = parse_robots("User-agent: *\r\nCrawl-delay: 5\r\n\r\nUser-agent: BadBot\r\nDisallow: /\r\n");
+    assert_eq!(r_crlf.delay_ms, 5000);
+    assert!(robots_allowed(&r_crlf, "/"));
+
+    // Bypass check: Crawl-delay-only Newscrawler block separated by a blank line must not inherit Googlebot's Allow.
+    let r_bypass =
+        parse_robots("User-agent: Newscrawler\nDisallow: /private\n\nUser-agent: Newscrawler\nCrawl-delay: 2\n\nUser-agent: Googlebot\nAllow: /private\n");
+    assert!(!robots_allowed(&r_bypass, "/private"));
+    assert_eq!(r_bypass.delay_ms, 2000);
+
+    // Without a blank line, Crawl-delay directly between User-agent lines still shares the group (crawl_hostile compat).
+    let r_inline = parse_robots("User-agent: *\nCrawl-delay: 0.1\nUser-agent: other\nDisallow: /p\n");
+    assert!(!robots_allowed(&r_inline, "/p"));
 }
 
 #[test]

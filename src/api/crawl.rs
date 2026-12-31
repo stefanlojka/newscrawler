@@ -4,7 +4,7 @@
 use super::robots::{Robots, robots_allowed};
 use super::scope::*;
 use super::{Fault, ScrapeSpec, bad};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -238,6 +238,12 @@ pub struct Crawl {
     spec: CrawlSpec,
     scope: Scope,
     robots: Robots,
+    /// Per-origin robots.txt cache for subdomains and external hosts when robots.txt is obeyed.
+    other_robots: HashMap<String, Robots>,
+    /// Origins whose `/robots.txt` still needs to be fetched before their queued URLs are evaluated.
+    need_robots: VecDeque<String>,
+    /// Queued `(url, depth, hops)` waiting on their origin's `/robots.txt`.
+    pending_robots: HashMap<String, Vec<(String, usize, usize)>>,
     stage: Stage,
     sitemaps: Vec<String>,
     sitemap_at: usize,
@@ -268,6 +274,8 @@ pub struct Crawl {
     paused_until_ms: u64,
     paused_ms: u64,
     refusals: usize,
+    /// Set once `give_up` triggers so concurrently in-flight pages cannot revive the crawl.
+    gave_up: bool,
     /// What a person who waits for this job should hear. The host takes the lines out.
     pub told: Vec<String>,
     /// A map's links, in the order found.
@@ -286,6 +294,7 @@ pub struct Crawl {
 }
 
 const HOPS_MAX: usize = 10;
+const OTHER_ROBOTS_MAX: usize = 1000;
 const SITEMAPS_MAX: usize = 50;
 const SITEMAPS_QUEUED: usize = 1000;
 /// How long sitemaps are read for the sake of a search or a pattern alone.
@@ -300,6 +309,14 @@ const PUT_OFF_MAX: usize = 5;
 const REFUSALS_MAX: usize = 3;
 const ROBOTS_TIMEOUT_MS: u64 = 10_000;
 const SITEMAP_TIMEOUT_MS: u64 = 15_000;
+
+fn origin_of(url: &str) -> String {
+    Url::parse(url).map(|p| p.origin().ascii_serialization()).unwrap_or_default()
+}
+
+fn allows_with(robots: &Robots, url: &str, k: &str) -> bool {
+    robots_allowed(robots, &robots_target(url)) && robots_allowed(robots, &robots_target(k))
+}
 
 /// `url`, and the scope of a job that starts there.
 fn start_at(url: &str) -> Result<(String, Scope), Fault> {
@@ -317,6 +334,9 @@ impl Crawl {
             spec,
             scope,
             robots: Robots::default(),
+            other_robots: HashMap::new(),
+            need_robots: VecDeque::new(),
+            pending_robots: HashMap::new(),
             stage,
             sitemaps: vec![],
             sitemap_at: 0,
@@ -339,6 +359,7 @@ impl Crawl {
             paused_until_ms: 0,
             paused_ms: 0,
             refusals: 0,
+            gave_up: false,
             told: vec![],
             candidates: vec![],
             errors: vec![],
@@ -415,8 +436,14 @@ impl Crawl {
     /// `next`. Answers whether it can be one: a page of another site can't. What was found and didn't come
     /// is asked for again, and so are robots.txt and the sitemaps. `counts` doesn't know such a crawl.
     pub fn recall(&mut self, n: &Note) -> bool {
+        if !self.noting {
+            return false;
+        }
         match n {
             Note::Found { url, depth, hops } => {
+                if without_login(url) != *url {
+                    return false;
+                }
                 let k = canonical(url);
                 if k.is_empty() || *hops > HOPS_MAX {
                     return false;
@@ -450,7 +477,12 @@ impl Crawl {
                 }
                 self.lose(*index);
             }
-            Note::Blocked { url, depth } => self.held.push((url.clone(), *depth)),
+            Note::Blocked { url, depth } => {
+                if without_login(url) != *url || canonical(url).is_empty() || !self.scope.allows(url) {
+                    return false;
+                }
+                self.held.push((url.clone(), *depth));
+            }
         }
         true
     }
@@ -507,7 +539,8 @@ impl Crawl {
 
     /// Pages known so far that fit in the limit, and those already here.
     pub fn counts(&self) -> (usize, usize) {
-        let waiting = self.active + self.again.len() + (self.stops.len() - self.sent);
+        let pending: usize = self.pending_robots.values().map(Vec::len).sum();
+        let waiting = self.active + self.again.len() + (self.stops.len() - self.sent) + pending;
         let total = (self.kept + waiting).min(self.spec.limit.max(self.kept));
         (if self.stage == Stage::Done { self.kept } else { total }, self.kept)
     }
@@ -530,18 +563,57 @@ impl Crawl {
         if self.spec.delay_ms > 0 { self.spec.delay_ms } else { self.robots.delay_ms }
     }
 
+    fn delay_for(&self, url: &str) -> u64 {
+        if self.spec.delay_ms > 0 {
+            return self.spec.delay_ms;
+        }
+        self.robots_for(url).map_or(self.robots.delay_ms, |r| r.delay_ms)
+    }
+
     /// The wait between pages that the site's robots.txt asked for and gets, or 0.
     pub fn site_delay_ms(&self) -> u64 {
         if self.spec.delay_ms > 0 { 0 } else { self.robots.delay_ms }
     }
 
     fn origin(&self) -> String {
-        Url::parse(&self.spec.url).map(|p| p.origin().ascii_serialization()).unwrap_or_default()
+        origin_of(&self.spec.url)
+    }
+
+    fn robots_for(&self, url: &str) -> Option<&Robots> {
+        if self.spec.ignore_robots {
+            return Some(&self.robots);
+        }
+        let orig = origin_of(url);
+        if orig.is_empty() || orig == self.origin() { Some(&self.robots) } else { self.other_robots.get(&orig) }
+    }
+
+    /// Evaluates `url` against its origin's `robots.txt` once known, or queues that origin's
+    /// `/robots.txt` to be fetched first.
+    fn queue_with_robots(&mut self, url: String, k: &str, depth: usize, hops: usize) {
+        if let Some(r) = self.robots_for(&url) {
+            if allows_with(r, &url, k) {
+                self.find(url, depth, hops);
+            } else {
+                self.block(url, depth);
+            }
+            return;
+        }
+        let orig = origin_of(&url);
+        if self.other_robots.len() + self.pending_robots.len() >= OTHER_ROBOTS_MAX && !self.pending_robots.contains_key(&orig) {
+            self.block(url, depth);
+            return;
+        }
+        let entry = self.pending_robots.entry(orig.clone()).or_default();
+        if entry.is_empty() {
+            self.need_robots.push_back(orig);
+        }
+        entry.push((url, depth, hops));
     }
 
     fn start_sitemaps(&mut self) {
         self.stage = Stage::Sitemaps;
-        if self.spec.sitemap != SitemapUse::Skip {
+        let skip_for_depth = self.kind == Kind::Crawl && self.spec.sitemap != SitemapUse::Only && self.spec.max_depth == 0;
+        if self.spec.sitemap != SitemapUse::Skip && !skip_for_depth {
             self.sitemaps = self.robots.sitemaps.clone();
             self.sitemaps.push(format!("{}/sitemap.xml", self.origin()));
         }
@@ -558,9 +630,11 @@ impl Crawl {
                 self.cut_short = true;
                 return None;
             }
-            let u = self.sitemaps[self.sitemap_at].clone();
+            let raw = self.sitemaps[self.sitemap_at].clone();
             self.sitemap_at += 1;
-            if self.sitemaps_read.insert(u.clone()) && !u.is_empty() {
+            let u = without_login(raw.trim());
+            let valid = Url::parse(&u).is_ok_and(|p| is_web(&p));
+            if valid && self.sitemaps_read.insert(u.clone()) {
                 url = Some(u);
             }
         }
@@ -591,12 +665,15 @@ impl Crawl {
             return;
         }
         // The start page is asked about like any other.
-        if from_start && self.visited.insert(self.visit_key(&canonical(&start))) {
-            if robots_allowed(&self.robots, &robots_target(&start)) { self.find(start, 0, 0) } else { self.blocked.push(start) }
+        let start_k = canonical(&start);
+        if from_start && self.visited.insert(self.visit_key(&start_k)) {
+            if self.allows(&start, &start_k) { self.find(start, 0, 0) } else { self.blocked.push(start) }
         }
         self.go_on();
-        for u in listed {
-            self.offer(&u, 1);
+        if self.spec.sitemap == SitemapUse::Only || self.spec.max_depth > 0 {
+            for u in listed {
+                self.offer(&u, 1);
+            }
         }
     }
 
@@ -643,7 +720,7 @@ impl Crawl {
     /// Whether robots.txt allows a link, also in its canonical form `k`, without its final slash: that is
     /// what a host may try next.
     fn allows(&self, url: &str, k: &str) -> bool {
-        robots_allowed(&self.robots, &robots_target(url)) && robots_allowed(&self.robots, &robots_target(k))
+        self.robots_for(url).is_none_or(|r| allows_with(r, url, k))
     }
 
     /// Queues a page.
@@ -684,7 +761,7 @@ impl Crawl {
             return;
         }
         let url = up_to(&link, '#').to_owned();
-        if self.allows(&url, &k) { self.find(url, depth, 0) } else { self.block(url, depth) }
+        self.queue_with_robots(url, &k, depth, 0);
     }
 
     /// What to do now. Call it until it stops answering `Fetch`.
@@ -710,7 +787,27 @@ impl Crawl {
         if self.stage == Stage::Done {
             return Step::Done;
         }
-        if (!self.again.is_empty() || self.sent < self.stops.len()) && self.kept + self.active < self.spec.limit {
+        if !self.need_robots.is_empty() && !self.gave_up && self.kept < self.spec.limit {
+            if self.active >= self.width() {
+                return Step::Busy;
+            }
+            if self.paused_until_ms > now_ms {
+                return Step::Wait { ms: self.paused_until_ms - now_ms };
+            }
+            let orig = self.need_robots.pop_front().expect("checked non-empty");
+            self.active += 1;
+            return Step::Fetch(Task {
+                url: format!("{orig}/robots.txt"),
+                purpose: Purpose::Robots,
+                timeout_ms: ROBOTS_TIMEOUT_MS,
+                follow: true,
+                want_links: false,
+                site: self.scope.domain.clone(),
+                index: 0,
+                named: false,
+            });
+        }
+        if !self.gave_up && (!self.again.is_empty() || self.sent < self.stops.len()) && self.kept + self.active < self.spec.limit {
             if self.active >= self.width() {
                 return Step::Busy;
             }
@@ -751,10 +848,26 @@ impl Crawl {
         self.active -= 1;
         match task.purpose {
             Purpose::Robots => {
-                if let Landed::Robots(r) = got {
+                let r = match got {
+                    Landed::Robots(r) => r,
+                    _ => Robots::default(),
+                };
+                if self.stage == Stage::Robots {
                     self.robots = r;
+                    self.start_sitemaps();
+                } else {
+                    let orig = origin_of(&task.url);
+                    let waiting = self.pending_robots.remove(&orig).unwrap_or_default();
+                    self.other_robots.insert(orig, r);
+                    for (url, depth, hops) in waiting {
+                        let k = canonical(&url);
+                        if self.allows(&url, &k) {
+                            self.find(url, depth, hops);
+                        } else {
+                            self.block(url, depth);
+                        }
+                    }
                 }
-                self.start_sitemaps();
                 return false;
             }
             Purpose::Sitemap => {
@@ -767,8 +880,9 @@ impl Crawl {
         }
         let Some(stop) = self.stops.get(task.index) else { return false };
         let (refused, depth) = (stop.refused, stop.depth);
-        if self.delay_ms() > 0 {
-            self.next_at_ms = now_ms.saturating_add(self.delay_ms());
+        let delay = self.delay_for(&stop.url);
+        if delay > 0 {
+            self.next_at_ms = now_ms.saturating_add(delay);
         }
         if !refused {
             self.refusals = 0;
@@ -782,13 +896,17 @@ impl Crawl {
                 if self.kind == Kind::Map {
                     self.candidates.push(url);
                     self.candidates.extend(links);
-                } else if task.want_links {
+                } else if task.want_links && !self.gave_up {
                     for l in &links {
                         self.offer(l, depth + 1);
                     }
                 }
             }
-            Landed::Moved { to } => self.moved(task.index, to, now_ms),
+            Landed::Moved { to } => {
+                if !self.gave_up {
+                    self.moved(task.index, to, now_ms);
+                }
+            }
             Landed::Failed(f) => self.miss(task.index, f, now_ms),
             Landed::Robots(_) | Landed::Sitemap(_) => {}
         }
@@ -806,6 +924,9 @@ impl Crawl {
             return false;
         }
         let page = task.purpose == Purpose::Page;
+        if task.purpose == Purpose::Robots && self.stage != Stage::Robots {
+            return false;
+        }
         if page && (self.stops.get(task.index).is_none_or(|s| s.put_off >= PUT_OFF_MAX) || site_domain(&host_key(&task.url)) != self.scope.domain) {
             return false;
         }
@@ -845,6 +966,9 @@ impl Crawl {
 
     /// Leaves the site alone: what was not fetched yet is an error.
     fn give_up(&mut self, now_ms: u64) {
+        self.gave_up = true;
+        self.need_robots.clear();
+        self.pending_robots.clear();
         let mut left: Vec<usize> = std::mem::take(&mut self.again).into();
         while self.sent < self.stops.len() {
             left.push(self.take_next());
@@ -879,12 +1003,12 @@ impl Crawl {
                 continue;
             }
             self.seen += 1;
-            if self.listed.len() < self.listed_cap && (!choosy || self.wants(&u)) {
+            if self.listed.len() < self.listed_cap && self.wants(&u) {
                 self.listed.push(u);
             }
         }
         if self.seen >= self.listed_cap && self.search_until_ms == 0 {
-            self.search_until_ms = now_ms + SEARCH_MS;
+            self.search_until_ms = now_ms.saturating_add(SEARCH_MS);
         }
     }
 
@@ -893,15 +1017,16 @@ impl Crawl {
     }
 
     fn wants(&self, u: &str) -> bool {
-        if self.kind == Kind::Map { self.link_of(u, &self.needle).is_some() } else { self.scope.allows(u) }
+        if self.kind == Kind::Map { self.link_of(u, &self.needle).is_some() } else { self.scope.allows(&without_login(u)) }
     }
 
     /// The address under which a map lists `u`, if it does.
     fn link_of(&self, u: &str, needle: &str) -> Option<String> {
-        if !self.scope.on_site(u) {
+        let bare = without_login(u);
+        if !self.scope.on_site(&bare) {
             return None;
         }
-        let k = canonical(u);
+        let k = canonical(&bare);
         let k = self.page_of(&k);
         (!k.is_empty() && (needle.is_empty() || k.to_lowercase().contains(needle))).then(|| k.to_owned())
     }
@@ -922,15 +1047,12 @@ impl Crawl {
         if let Some(why) = refused {
             return self.miss(index, Fault::new("REDIRECT", why), now_ms);
         }
+        let to = up_to(&to, '#').to_owned();
         let k = canonical(&to);
-        // To its own address with a slash, or with a cookie: worth one more try.
-        let key = if k == canonical(&from.url) { format!("redirect {to}") } else { self.visit_key(&k) };
+        // To its own address with a slash, a query under ignoreQueryParameters, or a cookie: worth one more try.
+        let key = if self.visit_key(&k) == self.visit_key(&canonical(&from.url)) { format!("redirect {to}") } else { self.visit_key(&k) };
         if self.visited.insert(key) {
-            if robots_allowed(&self.robots, &robots_target(&to)) {
-                self.find(to, from.depth, from.hops + 1);
-            } else {
-                self.block(to, from.depth);
-            }
+            self.queue_with_robots(to, &k, from.depth, from.hops + 1);
         }
         // Last, so that whoever reads only the first of these notes asks for this page again.
         self.lose(index);
@@ -968,17 +1090,103 @@ impl Crawl {
     }
 }
 
+/// Strips `<!-- ... -->` XML comments so commented tags and `<loc>` entries are ignored.
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some((before, after)) = rest.split_once("<!--") {
+        out.push_str(before);
+        match after.split_once("-->") {
+            Some((_, tail)) => rest = tail,
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decodes a `<loc>` body, keeping `<![CDATA[...]]>` segments literal (without entity decoding)
+/// while decoding XML entities in non-CDATA text.
+fn loc_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw.trim();
+    while let Some((before, after)) = rest.split_once("<![CDATA[") {
+        out.push_str(&xml_text(before));
+        match after.split_once("]]>") {
+            Some((literal, tail)) => {
+                out.push_str(literal);
+                rest = tail;
+            }
+            None => {
+                out.push_str(after);
+                return out.trim().to_owned();
+            }
+        }
+    }
+    out.push_str(&xml_text(rest));
+    out.trim().to_owned()
+}
+
+/// Whether `name` (with optional namespace prefix like `sm:loc`) equals `want` (ASCII case-insensitive).
+fn xml_tag_is(name: &str, want: &str) -> bool {
+    let local = name.rsplit(':').next().unwrap_or(name);
+    local.eq_ignore_ascii_case(want)
+}
+
 /// The URLs in a sitemap or a sitemap index.
 pub fn read_sitemap(xml: &str) -> Sitemap {
+    let clean = strip_xml_comments(xml);
     let mut urls = Vec::new();
-    let mut rest = xml;
-    while let Some((_, after)) = rest.split_once("<loc>")
-        && let Some((v, after)) = after.split_once("</loc>")
-    {
-        urls.push(xml_text(v.trim().replace("<![CDATA[", "").replace("]]>", "").trim()));
-        rest = after;
+    let mut is_index = false;
+    let mut seen_root = false;
+    let mut rest = clean.as_str();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        if rest.starts_with('?') || rest.starts_with('!') {
+            let Some(gt) = rest.find('>') else { break };
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[..gt];
+        rest = &rest[gt + 1..];
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            continue;
+        }
+        let self_closing = trimmed.ends_with('/');
+        let name = trimmed.trim_end_matches('/').split(|c: char| c.is_ascii_whitespace()).next().unwrap_or_default();
+        if !seen_root {
+            seen_root = true;
+            is_index = xml_tag_is(name, "sitemapindex");
+        }
+        if !self_closing && xml_tag_is(name, "loc") {
+            // Find matching closing tag `</...loc>`.
+            let mut scan = rest;
+            let mut end_at = None;
+            while let Some(pos) = scan.find("</") {
+                let after_close = &scan[pos + 2..];
+                if let Some(close_gt) = after_close.find('>') {
+                    let close_name = after_close[..close_gt].trim();
+                    if xml_tag_is(close_name, "loc") {
+                        let body_len = rest.len() - scan.len() + pos;
+                        end_at = Some((body_len, body_len + 2 + close_gt + 1));
+                        break;
+                    }
+                    scan = &after_close[close_gt + 1..];
+                } else {
+                    break;
+                }
+            }
+            if let Some((body_len, next_pos)) = end_at {
+                urls.push(loc_text(&rest[..body_len]));
+                rest = &rest[next_pos..];
+            } else {
+                break;
+            }
+        }
     }
-    Sitemap { urls, is_index: xml.contains("<sitemapindex") }
+    Sitemap { urls, is_index }
 }
 
 /// The five entities of XML, and character numbers.

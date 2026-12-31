@@ -180,6 +180,27 @@ fn indent_unit(json: &str) -> &str {
     }
 }
 
+/// Position just after a comma between `from` and `to` (ignoring whitespace and block comments).
+fn comma_after(s: &str, from: usize, to: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = from;
+    while i < to {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if b[i..to].starts_with(b"/*") {
+            let close = memchr::memmem::find(&b[i + 2..to], b"*/")?;
+            i += 2 + close + 2;
+        } else if b[i..to].starts_with(b"//") {
+            return None;
+        } else if b[i] == b',' {
+            return Some(i + 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// Sets the member `key` of the object at `path`. `path` must be there.
 fn put_member(s: &str, path: &[&str], key: &str, v: &Value) -> String {
     let Some(json) = blanked(s) else { return s.into() };
@@ -218,10 +239,11 @@ fn put_member(s: &str, path: &[&str], key: &str, v: &Value) -> String {
     // After a comma that is there already, and a comment on the same line.
     let next = skip_blank(json.as_bytes(), end);
     let same_line = s[end..next.max(end)].find('\n').map_or(next, |n| end + n);
-    let comma = s[end..same_line].find(|c: char| !c.is_whitespace()).filter(|&n| s.as_bytes()[end + n] == b',').map(|n| end + n + 1);
+    let comma = comma_after(s, end, same_line);
     let at = comma.unwrap_or(end);
     let tail = &s[at..same_line];
-    let after = if tail.contains("//") || tail.contains("*/") { at + tail.trim_end_matches('\r').len() } else { at };
+    let has_open_block = tail.rfind("/*").is_some_and(|open_pos| tail[open_pos + 2..].rfind("*/").is_none());
+    let after = if !has_open_block && (tail.contains("//") || tail.contains("*/")) { at + tail.trim_end_matches('\r').len() } else { at };
     format!("{}{}{}{line}{own}{member}{}", &s[..end], if comma.is_some() { "" } else { "," }, &s[end..after], &s[after..])
 }
 
@@ -247,9 +269,14 @@ fn drop_member(s: &str, path: &[&str], key: &str) -> String {
         let mut comma = None;
         if i + 1 < all.len() {
             end = skip_blank(json.as_bytes(), end) + 1;
-        } else if i > 0 {
-            // The comma before it goes too, but not what stands between them.
-            comma = Some(skip_blank(json.as_bytes(), all[i - 1].end));
+        } else {
+            if let Some(after_comma) = comma_after(&out, end, out.len()) {
+                end = after_comma;
+            }
+            if i > 0 {
+                // The comma before it goes too, but not what stands between them.
+                comma = Some(skip_blank(json.as_bytes(), all[i - 1].end));
+            }
         }
         // The whole line, when nothing else is on it.
         let first = out[..start].trim_end_matches([' ', '\t']).len();
@@ -271,13 +298,18 @@ const CODEX_REMOTE: [&str; 5] = ["url", "bearer_token_env_var", "bearer_token", 
 /// The names of a program that starts this server: this one, and the one it was rewritten from.
 const PROGRAMS: [&str; 2] = ["newscrawler", "fcb"];
 
+fn base_program(command: &str) -> String {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
 /// The arguments to start with: those that are there, when they already start this server.
 fn args_for(old: &Obj, want: &Entry) -> Vec<String> {
     let now = old.get("args").cloned().map(items).unwrap_or_default();
-    let mut now: Vec<String> = now.iter().map(|x| x.as_str().unwrap_or_default().to_owned()).collect();
+    let mut now: Vec<String> = now.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect();
     let command = text(old, "command");
-    let program = command.rsplit(['/', '\\']).next().unwrap_or_default();
-    if (!PROGRAMS.contains(&program) && command != want.command) || now.first().is_none_or(|a| a != "mcp") {
+    let program = base_program(command);
+    if (!PROGRAMS.contains(&program.as_str()) && command != want.command) || now.first().is_none_or(|a| a != "mcp") {
         return want.args.clone();
     }
     for a in &want.args {
@@ -295,11 +327,15 @@ fn from_shell(name: &str) -> Value {
 
 /// Whether an entry runs one of Firecrawl's servers.
 fn runs_firecrawl(v: &Value) -> bool {
-    let mut at = text_at(v, "command").to_owned();
+    let cmd = text_at(v, "command");
+    let program = base_program(cmd);
+    let mut at = cmd.to_owned();
     let urls = ["url", "serverUrl", "httpUrl"].iter().map(|k| text_at(v, k));
     let args = v["args"].as_array().into_iter().flatten().map(|x| x.as_str().unwrap_or_default());
     urls.chain(args).filter(|p| !p.is_empty()).for_each(|p| at += &format!(" {p}"));
-    at.contains("firecrawl") || PROGRAMS.iter().any(|p| at.ends_with(&format!("/{p} mcp")) || at.starts_with(&format!("{p} ")))
+    at.contains("firecrawl")
+        || (PROGRAMS.contains(&program.as_str()) && v["args"].as_array().and_then(|a| a.first()).and_then(Value::as_str) == Some("mcp"))
+        || PROGRAMS.iter().any(|p| at.ends_with(&format!("/{p} mcp")) || at.ends_with(&format!("\\{p} mcp")) || at.starts_with(&format!("{p} ")))
 }
 
 fn others(servers: &Obj, name: &str) -> Vec<String> {
