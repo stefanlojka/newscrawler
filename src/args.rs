@@ -33,6 +33,7 @@ pub struct Args {
     ignore_robots: bool,
     no_sitemap: bool,
     pub resume: bool,
+    pub update: bool,
     pub ca_files: Vec<String>,
     search: String,
     pub repeat: u64,
@@ -90,6 +91,7 @@ impl Default for Args {
             ignore_robots: false,
             no_sitemap: false,
             resume: false,
+            update: false,
             ca_files: vec![],
             search: String::new(),
             repeat: 1,
@@ -155,6 +157,13 @@ impl Args {
         }
         if a.cmd == "crawl" && a.resume && a.out.is_empty() {
             a.reject("--resume needs --out with the folder of the crawl to go on with");
+        }
+        if a.cmd == "crawl" && a.update && a.out.is_empty() {
+            a.reject("--update needs --out with the folder of the crawl to bring up to date");
+        }
+        // It would keep the pages of the last crawl without a look at the site.
+        if a.cmd == "crawl" && a.update && a.resume {
+            a.reject("--update and --resume don't go together: after a crawl that was stopped, --update alone fetches only what is missing or has changed");
         }
         a
     }
@@ -254,6 +263,7 @@ impl Args {
             "--ignore-robots" => self.ignore_robots = true,
             "--no-sitemap" => self.no_sitemap = true,
             "--resume" => self.resume = true,
+            "--update" => self.update = true,
             "--no-browser" => self.no_browser = true,
             "--open" => self.open = true,
             // JSON is what it prints anyway, and TLS 1.2 is always on.
@@ -397,8 +407,20 @@ const PAGE_FLAGS: [&str; 10] = [
     "--public-only",
     "--user-agent",
 ];
-const SITE_FLAGS: [&str; 11] =
-    ["--limit", "--max-depth", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--delay", "--concurrency", "--out", "--resume", "--ignore-robots"];
+const SITE_FLAGS: [&str; 12] = [
+    "--limit",
+    "--max-depth",
+    "--entire-domain",
+    "--include",
+    "--exclude",
+    "--no-sitemap",
+    "--delay",
+    "--concurrency",
+    "--out",
+    "--resume",
+    "--update",
+    "--ignore-robots",
+];
 const MAP_FLAGS: [&str; 10] =
     ["--limit", "--search", "--entire-domain", "--include", "--exclude", "--no-sitemap", "--ignore-robots", "--timeout", "--public-only", "--user-agent"];
 

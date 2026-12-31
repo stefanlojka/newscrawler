@@ -7,6 +7,7 @@ use crate::crawl::{CrawlOutcome, CrawlPage, file_name_for, run_crawl, run_map};
 use crate::documents::Converter;
 use crate::fetch::{VERSION, Web};
 use crate::folder::{Folder, Shelf, page_text};
+use crate::known::Known;
 use crate::login::{cmd_login, login_path, open_browser};
 use crate::mcp::{Said, cmd_mcp, init};
 use crate::net::{Names, Net, NetConfig, Trust, certificates_in};
@@ -34,7 +35,8 @@ usage:
                           [--header 'Name: value']... [--timeout MS] [--concurrency 16]
   newscrawler crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
                           [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency 8]
-                          [--out DIR [--resume]] [--ignore-robots] and the page options of scrape
+                          [--out DIR [--resume | --update]] [--ignore-robots] and the page options
+                          of scrape; --update fetches again only what changed since the last --update
   newscrawler map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
                           [--exclude REGEX]... [--no-sitemap] [--ignore-robots]
   newscrawler serve       [--host 127.0.0.1] [--port 3002] [--token TOKEN] [--allow-private]
@@ -215,7 +217,15 @@ async fn cmd_crawl(a: &Args, tools: &Tools) -> u8 {
         }
     };
     let late = shelf.is_none();
-    let res = run_crawl(tools, *crawl, true, false, shelf).await;
+    let mut tools = tools.clone();
+    let folder = shelf.as_ref().map(|s| s.at.clone());
+    if let Some(at) = folder.as_ref().filter(|_| a.update) {
+        match Known::open(at.known(), crawl.page_spec(), &a.user_agent) {
+            Ok(k) => tools.known = Some(Arc::new(k)),
+            Err(why) => eprintln!("warning: {why}. So every page is fetched whole."),
+        }
+    }
+    let res = run_crawl(&tools, *crawl, true, false, shelf).await;
     if let Some(why) = &res.unsaved {
         eprintln!("{why}. The crawl ended here, and --resume goes on with it.");
         return 1;
@@ -223,6 +233,11 @@ async fn cmd_crawl(a: &Args, tools: &Tools) -> u8 {
     if late && let Err(why) = save_pages(&res.pages, Path::new(&a.out)) {
         eprintln!("{why}");
         return 1;
+    }
+    if let (Some(k), Some(at)) = (&tools.known, &folder) {
+        let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
+        at.tidy(&k.close(&urls), &urls);
+        eprintln!("{} of {} pages have not changed since the last time.", k.unchanged().min(urls.len()), urls.len());
     }
     print_saved(&res, &a.out, &secs());
     0
@@ -513,7 +528,7 @@ async fn run(a: Args, trust: Trust) -> u8 {
     let names = Arc::new(Names::default());
     let net = |open, strict| Net::new(NetConfig::new(open, strict, trust.clone()), names.clone());
     let agent = Some(a.user_agent.clone()).filter(|u| !u.is_empty());
-    let tools = Tools { web: Arc::new(Web::new(net(open, false), agent)), converter: Converter::default() };
+    let tools = Tools { web: Arc::new(Web::new(net(open, false), agent)), converter: Converter::default(), known: None };
     // FIRECRAWL_API_URL may be on this machine, whatever pages may be read.
     let cloud = Arc::new(Cloud::new(CloudCfg::from_env(), net(true, true), login_path()));
     match a.cmd.as_str() {

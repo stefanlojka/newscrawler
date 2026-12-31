@@ -69,7 +69,7 @@ const LOCK_TRIES: usize = 20;
 const START_OVER: &str = "or leave out --resume to start over.";
 
 /// Options that open a file itself, never what a link leads to, and do not wait for the other end of a pipe.
-fn no_links(how: &mut OpenOptions) -> &mut OpenOptions {
+pub(crate) fn no_links(how: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(how, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     // FILE_FLAG_OPEN_REPARSE_POINT
@@ -173,6 +173,23 @@ impl Folder {
     /// Where a page waits for its name.
     fn waiting(&self, index: usize) -> PathBuf {
         self.dir.join(format!("{}-{index}.md", self.stem))
+    }
+
+    /// Where it is kept what the next crawl can use.
+    pub fn known(&self) -> PathBuf {
+        self.dir.join(format!("{}.known", self.stem))
+    }
+
+    /// Removes files that an earlier crawl made of the pages in `left`, under the numbers there, when none
+    /// of the files of this one, which are of `urls`, has the same name.
+    pub fn tidy(&self, left: &[(String, usize)], urls: &[&str]) {
+        let names: HashSet<String> = urls.iter().enumerate().map(|(k, url)| name_key(url, k + 1)).collect();
+        for (url, n) in left {
+            let path = self.page(url, *n);
+            if !names.contains(&name_key(url, *n)) && is_page(&path, url) {
+                let _ = self.remove(&path);
+            }
+        }
     }
 
     fn page(&self, url: &str, number: usize) -> PathBuf {

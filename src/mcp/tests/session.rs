@@ -201,7 +201,7 @@ async fn protocol_validation_additional_properties_fit_list_and_program_helpers(
     std::fs::write(&sample, "<main><h1>Hi</h1><p>World</p></main>").unwrap();
     assert_eq!(read_file(sample.to_str().unwrap()).unwrap().len(), 36);
     assert_eq!(read_file(dir.to_str().unwrap()).unwrap_err().status, 400);
-    let tools = crate::scrape::Tools { web: Arc::new(crate::fetch::Web::new(net(), None)), converter: crate::documents::Converter::default() };
+    let tools = crate::scrape::Tools { web: Arc::new(crate::fetch::Web::new(net(), None)), converter: crate::documents::Converter::default(), known: None };
     let desk = crate::serve::Desk::new(tools, Arc::new(c_search), crate::api::Gate::default());
     let parsed = parse_file(&desk, sample.to_str().unwrap(), "", "{}").await.unwrap();
     assert!(parsed.status == 200 && parsed.body.contains("# Hi"), "{}", parsed.body);

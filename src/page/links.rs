@@ -62,7 +62,7 @@ fn climb<'a, 'b>(mut dir: &'a [u8], root: usize, mut v: &'b [u8]) -> (&'a [u8], 
     while let Some(rest) = v.strip_prefix(b"../") {
         v = rest;
         if dir.len() > root + 1 {
-            let to = memchr::memrchr(b'/', &dir[..dir.len() - 1]).map_or(root, |i| i);
+            let to = memchr::memrchr(b'/', &dir[..dir.len() - 1]).unwrap_or(root);
             dir = &dir[..=to];
         }
     }

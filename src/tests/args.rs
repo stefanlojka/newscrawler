@@ -72,6 +72,10 @@ fn resume_goes_with_crawl_out() {
     assert!(a.resume && a.bad.is_none() && a.idle_flags().is_empty());
     assert!(parse(&["crawl", "https://e.com/", "--resume"]).bad.unwrap().contains("--out"));
     assert_eq!(parse(&["map", "https://e.com/", "--resume"]).idle_flags(), ["--resume"]);
+    let a = parse(&["crawl", "https://e.com/", "--out", "x", "--update"]);
+    assert!(a.update && a.bad.is_none() && a.idle_flags().is_empty());
+    assert!(parse(&["crawl", "https://e.com/", "--update"]).bad.unwrap().contains("--out"));
+    assert!(parse(&["crawl", "https://e.com/", "--out", "x", "--update", "--resume"]).bad.unwrap().contains("don't go together"));
 }
 
 #[test]

@@ -120,6 +120,8 @@ impl Web {
         if !refused || left.is_zero() || headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept")) {
             return Ok(r);
         }
+        // Nor does it matter this time whether the page changed.
+        let mine: Vec<(String, String)> = mine.into_iter().filter(|(n, _)| !n.to_ascii_lowercase().starts_with("if-")).collect();
         match self.send_until(self.request(url, left, ACCEPT_HTML, &mine), deadline, follow, away).await {
             Ok(html) if html.status < 400 || pause_asked(&html) > 0 => Ok(html),
             _ => Ok(r),

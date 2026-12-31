@@ -10,6 +10,7 @@ pub mod crawl;
 pub mod documents;
 pub mod fetch;
 pub mod folder;
+pub mod known;
 pub mod login;
 pub mod mcp;
 pub mod net;

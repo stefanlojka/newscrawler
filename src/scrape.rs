@@ -5,6 +5,7 @@ use crate::charset;
 use crate::cloud::{Cloud, text_at};
 use crate::documents::{Converter, Kind, Origin, kind_of, scrape_document, url_extension};
 use crate::fetch::{Web, fault_of, left_until, pause_asked, plain_body, resolve, undecoded};
+use crate::known::{Known, Stamp};
 use crate::net::Response;
 use crate::page::{self, BadSelector, Conversion, LinkUse, convert, decode_entities, each_once, read_selectors};
 use base64::Engine;
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 pub struct Tools {
     pub web: Arc<Web>,
     pub converter: Converter,
+    /// The pages of an earlier crawl, to ask only whether they changed.
+    pub known: Option<Arc<Known>>,
 }
 
 /// What came of one URL.
@@ -311,13 +314,32 @@ async fn scrape_from(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way: Way,
     let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms);
     let mut at = url.to_owned();
     let mut refreshes = 0;
+    // What is known is of one address, not of where it may lead.
+    let known = tools.known.as_ref().filter(|_| !way.follow);
+    let own = spec.headers.iter().any(|(n, _)| n.to_ascii_lowercase().starts_with("if-"));
+    let mut before = known.filter(|_| !own).and_then(|k| k.page(url, way.want_links));
+    let mut headers = before.as_ref().map(|b| b.stamp.headers()).unwrap_or_default();
+    headers.extend_from_slice(&spec.headers);
     loop {
-        let r = match tools.web.fetch_page(&at, left_until(deadline), way.follow, &spec.headers, away).await {
+        let r = match tools.web.fetch_page(&at, left_until(deadline), way.follow, &headers, away).await {
             Ok(r) => r,
             Err(e) => return Landing::of(Scraped::Failed(fault_of(&e))),
         };
         at.clone_from(&r.url);
         *pause = pause_asked(&r);
+        if r.status == 304
+            && let (Some(k), Some(b)) = (known, before.take())
+        {
+            k.same_again();
+            return b.landing();
+        }
+        let stamp = known.and_then(|_| Stamp::of(&r));
+        let kept = |l: Landing| {
+            if let Some(k) = known {
+                k.keep(url, stamp, way.want_links, &l);
+            }
+            l
+        };
         let to = r.header("location");
         if !way.follow && (300..400).contains(&r.status) && !to.is_empty() {
             return match resolve(&at, &to) {
@@ -331,10 +353,10 @@ async fn scrape_from(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way: Way,
         let digest = tokio::task::spawn_blocking(move || digest(r, &for_it, way.want_links, refresh)).await;
         match digest {
             Err(_) => return Landing::failed("FETCH_FAILED", "This page could not be converted."),
-            Ok(Digest::Done(l)) => return l,
+            Ok(Digest::Done(l)) => return kept(l),
             Ok(Digest::Document { kind, body, file }) => {
                 let from = Origin { url: &at, status, content_type: &content_type };
-                return Landing::of(scrape_document(&tools.converter, kind, body, from, spec, deadline).await).with_file(&file);
+                return kept(Landing::of(scrape_document(&tools.converter, kind, body, from, spec, deadline).await).with_file(&file));
             }
             Ok(Digest::Refresh(next)) => {
                 if !way.follow {
