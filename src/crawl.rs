@@ -255,7 +255,8 @@ pub async fn run_crawl(tools: &Tools, crawl: Crawl, strict: bool, as_json: bool,
         tokio::select! {
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 let f = done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-                if f.pause_ms > 0 && run.crawl.put_off(&f.task, f.pause_ms, now()) {
+                let later = if f.pause_ms > 0 { run.crawl.put_off(&f.task, f.pause_ms, now()) } else { run.crawl.once_more(&f.task, &f.landed, now()) };
+                if later {
                     continue;
                 }
                 let put = match (&at, &f.page) {

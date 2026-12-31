@@ -29,6 +29,8 @@ pub struct Args {
     excludes: Vec<String>,
     delay_s: Option<f64>,
     pub concurrency: Option<u64>,
+    /// Whether a crawl finds out how many pages to fetch at once.
+    pub auto: bool,
     pub out: String,
     ignore_robots: bool,
     no_sitemap: bool,
@@ -87,6 +89,7 @@ impl Default for Args {
             excludes: vec![],
             delay_s: None,
             concurrency: None,
+            auto: false,
             out: String::new(),
             ignore_robots: false,
             no_sitemap: false,
@@ -161,6 +164,9 @@ impl Args {
         if a.cmd == "crawl" && a.update && a.out.is_empty() {
             a.reject("--update needs --out with the folder of the crawl to bring up to date");
         }
+        if a.auto && a.cmd != "crawl" {
+            a.reject("--concurrency auto is for crawl; give a number here");
+        }
         // It would keep the pages of the last crawl without a look at the site.
         if a.cmd == "crawl" && a.update && a.resume {
             a.reject("--update and --resume don't go together: after a crawl that was stopped, --update alone fetches only what is missing or has changed");
@@ -202,7 +208,10 @@ impl Args {
             "--timeout" => self.timeout_ms = self.number(flag, v, MS_MAX),
             "--limit" | "-l" => self.limit = Some(self.number(flag, v, COUNT_MAX)),
             "--max-depth" => self.max_depth = Some(self.number(flag, v, COUNT_MAX)),
-            "--concurrency" | "-c" => self.concurrency = Some(self.number(flag, v, 64)),
+            "--concurrency" | "-c" => {
+                self.auto = v.eq_ignore_ascii_case("auto");
+                self.concurrency = if self.auto { None } else { Some(self.number(flag, v, 64)) };
+            }
             "--include" => self.includes.push(v.into()),
             "--exclude" => self.excludes.push(v.into()),
             "--delay" => match v.parse::<f64>() {

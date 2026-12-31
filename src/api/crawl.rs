@@ -1,6 +1,7 @@
 //! One crawl, batch or map as a state machine: results go in, the next things to fetch come out.
 //! The host decides how to fetch and how many run at once, up to the job's own limit.
 
+use super::pace::{Pace, Strain};
 use super::robots::{Robots, robots_allowed};
 use super::scope::*;
 use super::{Fault, ScrapeSpec, bad};
@@ -236,6 +237,8 @@ impl Stop {
 pub struct Crawl {
     kind: Kind,
     spec: CrawlSpec,
+    /// Finds out how many pages to fetch at once, unless the caller says it.
+    pace: Option<Pace>,
     scope: Scope,
     robots: Robots,
     /// Per-origin robots.txt cache for subdomains and external hosts when robots.txt is obeyed.
@@ -343,6 +346,7 @@ impl Crawl {
         Crawl {
             kind,
             spec,
+            pace: None,
             scope,
             robots: Robots::default(),
             other_robots: HashMap::new(),
@@ -540,7 +544,51 @@ impl Crawl {
 
     /// The most pages to fetch at once.
     pub fn width(&self) -> usize {
-        if self.delay_ms() > 0 { 1 } else { self.spec.concurrency }
+        if self.delay_ms() > 0 { 1 } else { self.pace.as_ref().map_or(self.spec.concurrency, Pace::width) }
+    }
+
+    /// Finds out from here on how many pages to fetch at once, by how the site takes it. The host asks
+    /// `once_more` about each page that comes.
+    pub fn find_pace(&mut self) {
+        self.pace = Some(Pace::default());
+    }
+
+    /// Whether a page is fetched again, because it may have failed only for too many at once. If so, there
+    /// is no need for `landed`. It is never so when the caller has set the pace.
+    pub fn once_more(&mut self, task: &Task, got: &Landed, now_ms: u64) -> bool {
+        let was = self.width();
+        let (Some(pace), Landed::Failed(f), Purpose::Page) = (&mut self.pace, got, task.purpose) else { return false };
+        let how = match (f.code.as_str(), f.error.as_str()) {
+            ("HTTP_ERROR", "HTTP 429") => Strain::TooMany,
+            ("HTTP_ERROR", "HTTP 502" | "HTTP 503" | "HTTP 504") | ("SCRAPE_TIMEOUT" | "FETCH_FAILED", _) => Strain::Failing,
+            _ => return false,
+        };
+        let worth = pace.strained(task.index, how);
+        self.tell_pace(was);
+        let Some(stop) = self.stops.get_mut(task.index) else { return false };
+        if !worth || self.stage == Stage::Done || self.gave_up || self.active == 0 {
+            return false;
+        }
+        if how == Strain::TooMany {
+            let wait = 1000 << stop.put_off.min(PUT_OFF_MAX);
+            // A site that says no more than that is not given up when there is no time left to wait.
+            return self.paused_ms + wait <= PAUSES_MS && self.put_off(task, wait, now_ms);
+        }
+        // A page that takes forever would hold up the end twice.
+        if stop.put_off >= if f.code == "SCRAPE_TIMEOUT" { 1 } else { 2 } {
+            return false;
+        }
+        stop.put_off += 1;
+        self.active -= 1;
+        self.again.push_back(task.index);
+        true
+    }
+
+    fn tell_pace(&mut self, was: usize) {
+        let now = self.width();
+        if now < was {
+            self.told.push(format!("The site can't take {was} pages at once, so it is asked for {now}."));
+        }
     }
 
     /// The address it starts from.
@@ -880,6 +928,9 @@ impl Crawl {
             }
             let index = self.again.pop_front().unwrap_or_else(|| self.take_next());
             self.active += 1;
+            if let Some(p) = &mut self.pace {
+                p.began(index, self.active, now_ms);
+            }
             let stop = &self.stops[index];
             return Step::Fetch(Task {
                 url: stop.url.clone(),
@@ -900,6 +951,9 @@ impl Crawl {
             return Step::Busy;
         }
         self.stage = Stage::Done;
+        if let Some(p) = self.pace.as_ref().filter(|_| self.delay_ms() == 0) {
+            self.told.push(format!("Up to {} pages were fetched at once.", p.peak()));
+        }
         Step::Done
     }
 
@@ -945,6 +999,9 @@ impl Crawl {
                 return false;
             }
             Purpose::Page => {}
+        }
+        if let Some(p) = &mut self.pace {
+            p.came(task.index, now_ms);
         }
         let Some(stop) = self.stops.get(task.index) else { return false };
         let (refused, depth) = (stop.refused, stop.depth);
@@ -997,6 +1054,11 @@ impl Crawl {
         }
         if page && (self.stops.get(task.index).is_none_or(|s| s.put_off >= PUT_OFF_MAX) || site_domain(&host_key(&task.url)) != self.scope.domain) {
             return false;
+        }
+        let was = self.width();
+        if page && let Some(p) = &mut self.pace {
+            p.strained(task.index, Strain::TooMany);
+            self.tell_pace(was);
         }
         // Pages that were fetched side by side share one pause.
         let until = now_ms.saturating_add(wait_ms.max(1000));

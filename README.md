@@ -9,7 +9,7 @@ A news reader and web crawler for the command line, in Rust.
 
 The crawler is [firecrawl-blood](https://github.com/firecrawl/firecrawl-blood) 0.6.0, rewritten in Rust and extended by [stefanlojka](https://github.com/stefanlojka) in December 2026. firecrawl-blood is itself a port of [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local), Firecrawl's own Rust program. If you want the supported one, use that. This is not an official release, and has no connection with Firecrawl.
 
-**What is tested:** newscrawler has only been run on macOS. It has code for Linux and Windows that nobody has tried yet. Requests and logins to the real Firecrawl Cloud are untried as well; the tests use a stand-in.
+**What is tested:** every change is tested on macOS, Linux and Windows by GitHub, against sites on the same machine. Real sites have only been tried on macOS. Requests and logins to the real Firecrawl Cloud are untried as well; the tests use a stand-in.
 
 ## Install
 
@@ -126,6 +126,7 @@ newscrawler scrape https://example.com --format markdown,html,rawHtml,links --in
 newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs            # a Markdown file per page
 newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs --resume   # goes on where that one stopped
 newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs --update   # brings that folder up to date
+newscrawler crawl https://docs.firecrawl.dev --limit 1000 --out docs --concurrency auto   # as fast as the site takes well
 newscrawler map https://docs.firecrawl.dev --search scrape
 
 newscrawler serve --port 3002      # the Firecrawl v2 API on 127.0.0.1, for its SDKs
@@ -180,7 +181,7 @@ What you may notice:
 - **PDF and Office files can come out differently** in headings, tables and spacing. A line that is alone in a PDF becomes a heading.
 - **Sites see `Newscrawler`**, not `FirecrawlBlood`, and a robots.txt group for `newscrawler` is the one that counts. Without one, groups for Firecrawl's crawlers can still forbid pages, but not allow them.
 - **Error texts of the network** have other words. The codes are the same.
-- **`today`, `topic` and `crawl --update`** are new.
+- **`today`, `topic`, `crawl --update` and `crawl --concurrency auto`** are new.
 - The HTML cleaning and Markdown rules are ported one by one, with their tests.
 
 There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.7.0` at the end of the User-Agent; `--user-agent` changes it.
@@ -192,7 +193,7 @@ cargo test                                               # no network needed
 python3 tests/live/crawl_hostile.py target/release/newscrawler   # and the others in tests/live: the program against sites on this machine
 ```
 
-`tests/live` has the original's scripts, `news_live.py` for `today` and `topic`, which asks no real site and no Claude, and `crawl_update.py` for `--update`. These expectations were changed:
+`tests/live` has the original's scripts, `news_live.py` for `today` and `topic`, which asks no real site and no Claude, `crawl_update.py` for `--update`, and `crawl_auto.py` for `--concurrency auto`. These expectations were changed:
 
 - `headers_hostile` and `cloud_hostile`: the case of header names, which has no meaning in HTTP. `cloud_hostile` also expects `Newscrawler` in the User-Agent.
 - `tls12_hostile`: TLS 1.2 also works without `--tls12`, and a crawl may open a few more connections.

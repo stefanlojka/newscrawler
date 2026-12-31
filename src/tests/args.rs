@@ -136,3 +136,13 @@ fn what_makes_a_crawl_another_one_is_which_pages_it_takes_and_what_of_them_in_an
     let dash = parse(&["topic", "--", "-foo", "--bar"]);
     assert!(dash.bad.is_none() && dash.targets == ["-foo", "--bar"]);
 }
+
+#[test]
+fn concurrency_can_be_found_out_by_a_crawl_only() {
+    let auto = parse(&["crawl", "https://e.com/", "--concurrency", "auto"]);
+    assert!(auto.bad.is_none() && auto.auto && auto.concurrency.is_none());
+    let last = parse(&["crawl", "https://e.com/", "-c", "auto", "-c", "4"]);
+    assert!(last.bad.is_none() && !last.auto && last.concurrency == Some(4));
+    assert!(parse(&["scrape", "https://e.com/", "--concurrency", "auto"]).bad.is_some());
+    assert!(parse(&["crawl", "https://e.com/", "--concurrency", "fast"]).bad.is_some());
+}

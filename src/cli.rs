@@ -34,7 +34,8 @@ usage:
                           [--include-tags TAGS] [--exclude-tags TAGS] [--no-same-page-links]
                           [--header 'Name: value']... [--timeout MS] [--concurrency 16]
   newscrawler crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
-                          [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency 8]
+                          [--exclude REGEX]... [--no-sitemap] [--delay SECONDS]
+                          [--concurrency 8 | --concurrency auto]
                           [--out DIR [--resume | --update]] [--ignore-robots] and the page options
                           of scrape; --update fetches again only what changed since the last --update
   newscrawler map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
@@ -201,6 +202,9 @@ async fn cmd_crawl(a: &Args, tools: &Tools) -> u8 {
         }
         _ => return 1,
     };
+    if a.auto {
+        crawl.find_pace();
+    }
     let started = Instant::now();
     let secs = || format!("{:.2}", started.elapsed().as_secs_f64());
     if a.out.is_empty() {

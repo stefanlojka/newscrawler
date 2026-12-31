@@ -2,6 +2,7 @@
 
 mod crawl;
 mod jobs;
+mod pace;
 mod read;
 mod reply;
 mod resume;

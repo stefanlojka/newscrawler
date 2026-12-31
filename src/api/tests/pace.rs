@@ -1,0 +1,117 @@
+use super::*;
+
+const PAGES: usize = 1500;
+
+/// A site that works on `cores` pages at a time, `ms` each, and refuses with `no` what is over `most`.
+struct Model {
+    cores: usize,
+    ms: u64,
+    most: usize,
+    no: &'static str,
+    /// How long it takes until a refusal is known.
+    late: u64,
+}
+
+struct Ran {
+    ms: u64,
+    peak: usize,
+    asked: usize,
+    failed: usize,
+    told: Vec<String>,
+}
+
+/// Crawls the site, at the pace it takes well or `fixed` pages at once.
+fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
+    let mut c = Crawl::new(CrawlSpec { url: "https://e.com/".into(), limit: PAGES, concurrency: fixed.unwrap_or(8), ..CrawlSpec::default() }).unwrap();
+    if fixed.is_none() {
+        c.find_pace();
+    }
+    let all: Vec<String> = (1..PAGES).map(|i| format!("https://e.com/{i}")).collect();
+    // What is on its way, when it comes, and whether the site refuses it.
+    let mut out: Vec<(u64, Task, bool)> = vec![];
+    let mut free = vec![0u64; m.cores];
+    let mut told = vec![];
+    let (mut now, mut peak, mut asked) = (0, 0, 0);
+    loop {
+        let step = c.next(now);
+        told.append(&mut c.told);
+        let until = match step {
+            Step::Fetch(t) => {
+                let over = t.purpose == Purpose::Page && out.len() >= m.most;
+                asked += usize::from(t.purpose == Purpose::Page);
+                let at = if over {
+                    now + m.late
+                } else {
+                    let core = free.iter_mut().min().unwrap();
+                    // Not every page takes the same time.
+                    *core = now.max(*core) + m.ms * (80 + (asked as u64 * 7) % 40) / 100;
+                    *core
+                };
+                out.push((at, t, over));
+                peak = peak.max(out.len());
+                continue;
+            }
+            Step::Done => return Ran { ms: now, peak, asked, failed: c.errors.len(), told },
+            Step::Wait { ms } => now + ms,
+            Step::Busy => u64::MAX,
+        };
+        let next = out.iter().enumerate().min_by_key(|(_, o)| o.0).map(|(i, o)| (i, o.0));
+        let Some((i, at)) = next.filter(|n| n.1 <= until) else {
+            now = until;
+            continue;
+        };
+        now = now.max(at);
+        let (_, t, over) = out.remove(i);
+        let got = match t.purpose {
+            Purpose::Robots => Landed::Robots(parse_robots(robots)),
+            Purpose::Sitemap => Landed::Sitemap(Sitemap::default()),
+            Purpose::Page if over => Landed::Failed(Fault::new(if m.no.starts_with("HTTP") { "HTTP_ERROR" } else { "FETCH_FAILED" }, m.no)),
+            Purpose::Page => Landed::Page { url: t.url.clone(), links: if t.url == "https://e.com/" { all.clone() } else { vec![] } },
+        };
+        if !c.once_more(&t, &got, now) {
+            c.landed(&t, got, now);
+        }
+    }
+}
+
+const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5 };
+
+#[test]
+fn a_site_that_keeps_up_gets_more_at_once() {
+    let (auto, eight) = (crawl(&ROOMY, None, ""), crawl(&ROOMY, Some(8), ""));
+    assert_eq!((auto.peak, auto.asked, auto.failed), (PACE_MOST, PAGES, 0));
+    assert!(auto.ms * 5 < eight.ms * 2, "{} ms, and {} ms with 8", auto.ms, eight.ms);
+    assert!(auto.told.iter().any(|l| l == "Up to 32 pages were fetched at once."), "{:?}", auto.told);
+}
+
+#[test]
+fn a_site_that_gets_no_faster_stays_at_eight() {
+    let m = Model { cores: 8, ..ROOMY };
+    let (auto, eight) = (crawl(&m, None, ""), crawl(&m, Some(8), ""));
+    // It has to try 16 once to know.
+    assert!(auto.peak == 16 && auto.asked == PAGES && auto.failed == 0);
+    assert!(auto.ms < eight.ms * 21 / 20);
+}
+
+#[test]
+fn a_site_that_refuses_gets_fewer_and_no_page_is_lost() {
+    for no in ["HTTP 429", "HTTP 503", "The connection was reset."] {
+        for (most, late) in [(12, 5), (20, 5), (12, 500), (20, 500), (12, 3000), (20, 3000)] {
+            let r = crawl(&Model { most, no, late, ..ROOMY }, None, "");
+            assert_eq!(r.failed, 0, "{no}, {most}, {late} ms");
+            assert!(r.asked < PAGES + 100, "{no}, {most}, {late} ms: {} requests", r.asked);
+            assert!(r.told.iter().any(|l| l.starts_with("The site can't take ")), "{:?}", r.told);
+        }
+    }
+    // Also when even 8 are too many, if the site says so.
+    let r = crawl(&Model { most: 4, no: "HTTP 429", ..ROOMY }, None, "");
+    assert!(r.failed == 0 && r.asked < PAGES + 60, "{} failed, {} requests, {:?}", r.failed, r.asked, r.told);
+}
+
+#[test]
+fn a_crawl_delay_and_a_number_are_kept() {
+    let r = crawl(&ROOMY, None, "User-agent: *\nCrawl-delay: 1\n");
+    assert!(r.peak == 1 && r.ms >= (PAGES as u64 - 1) * 1000 && r.told.is_empty(), "{:?}", r.told);
+    let r = crawl(&Model { most: 4, no: "HTTP 429", ..ROOMY }, Some(8), "");
+    assert!(r.peak == 8 && r.asked == PAGES && r.failed > 0 && r.told.is_empty());
+}
