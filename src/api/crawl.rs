@@ -4,7 +4,7 @@
 use super::robots::{Robots, robots_allowed};
 use super::scope::*;
 use super::{Fault, ScrapeSpec, bad};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -123,7 +123,7 @@ pub struct Task {
     /// The site this job is about, as `site_domain` gives it. A sitemap elsewhere may be read only
     /// over https and never from a private address.
     pub site: String,
-    /// Its place in the order pages were found.
+    /// Its place in the order pages were found, or in which sitemaps were asked for.
     pub index: usize,
     /// Whether the caller named this site. If not, `is_private_header` says which of the caller's
     /// headers must stay away from it.
@@ -248,6 +248,15 @@ pub struct Crawl {
     sitemaps: Vec<String>,
     sitemap_at: usize,
     sitemaps_read: HashSet<String>,
+    /// Sitemaps are fetched side by side, but read in the order they were asked for, so that a crawl finds
+    /// its pages in the same order every time. How many were asked for, how many of them were read, how
+    /// many are on their way, and those that came before their turn.
+    maps_sent: usize,
+    maps_in: usize,
+    maps_out: usize,
+    maps_early: BTreeMap<usize, Sitemap>,
+    /// How many of those that were read list pages and not sitemaps.
+    leaves: usize,
     /// Page URLs from the sitemaps. With a search or patterns, only those that they keep.
     listed: Vec<String>,
     listed_cap: usize,
@@ -266,9 +275,9 @@ pub struct Crawl {
     /// Links in their canonical form.
     visited: HashSet<String>,
     next_at_ms: u64,
-    /// What the site put off: pages by their index, and a sitemap.
+    /// What the site put off: pages by their index, and sitemaps.
     again: VecDeque<usize>,
-    sitemap_again: Option<String>,
+    sitemap_again: VecDeque<(usize, String)>,
     /// Until when nothing is fetched, how long that was for in all, and how many answers in a row
     /// asked for more than there is.
     paused_until_ms: u64,
@@ -296,6 +305,8 @@ pub struct Crawl {
 const HOPS_MAX: usize = 10;
 const OTHER_ROBOTS_MAX: usize = 1000;
 const SITEMAPS_MAX: usize = 50;
+/// The most sitemaps to fetch at once.
+const SITEMAPS_WIDTH: usize = 4;
 const SITEMAPS_QUEUED: usize = 1000;
 /// How long sitemaps are read for the sake of a search or a pattern alone.
 const SEARCH_MS: u64 = 10_000;
@@ -341,6 +352,11 @@ impl Crawl {
             sitemaps: vec![],
             sitemap_at: 0,
             sitemaps_read: HashSet::new(),
+            maps_sent: 0,
+            maps_in: 0,
+            maps_out: 0,
+            maps_early: BTreeMap::new(),
+            leaves: 0,
             listed: vec![],
             listed_cap,
             seen: 0,
@@ -355,7 +371,7 @@ impl Crawl {
             visited: HashSet::new(),
             next_at_ms: 0,
             again: VecDeque::new(),
-            sitemap_again: None,
+            sitemap_again: VecDeque::new(),
             paused_until_ms: 0,
             paused_ms: 0,
             refusals: 0,
@@ -415,7 +431,7 @@ impl Crawl {
             ..scope
         };
         let limit = m.limit.clamp(1, 100_000_000);
-        let spec = CrawlSpec { url, limit, sitemap: m.sitemap, ignore_query: m.ignore_query, concurrency: 1, ..CrawlSpec::default() };
+        let spec = CrawlSpec { url, limit, sitemap: m.sitemap, ignore_query: m.ignore_query, concurrency: SITEMAPS_WIDTH, ..CrawlSpec::default() };
         let mut c = Crawl::machine(Kind::Map, spec, scope, Stage::Robots, limit * 2);
         c.needle = m.search.to_lowercase();
         Ok(c)
@@ -540,7 +556,8 @@ impl Crawl {
     /// Pages known so far that fit in the limit, and those already here.
     pub fn counts(&self) -> (usize, usize) {
         let pending: usize = self.pending_robots.values().map(Vec::len).sum();
-        let waiting = self.active + self.again.len() + (self.stops.len() - self.sent) + pending;
+        let reading = usize::from(self.stage == Stage::Sitemaps && self.maps_out > 0);
+        let waiting = self.active + reading + self.again.len() + (self.stops.len() - self.sent) + pending;
         let total = (self.kept + waiting).min(self.spec.limit.max(self.kept));
         (if self.stage == Stage::Done { self.kept } else { total }, self.kept)
     }
@@ -619,15 +636,30 @@ impl Crawl {
         }
     }
 
-    /// Everything but the pages is fetched one at a time.
-    fn next_sitemap(&mut self, now_ms: u64) -> Option<Task> {
-        if self.listed.len() >= self.listed_cap || self.refusals >= REFUSALS_MAX {
+    /// How many sitemaps may be asked for before the first of them is read. The first one is fetched
+    /// alone: many hold more pages than are wanted, and then no other is needed. After it, as many as it
+    /// takes if the others are like those before.
+    fn sitemaps_width(&self) -> usize {
+        if self.delay_ms() > 0 || self.leaves == 0 {
+            return 1;
+        }
+        let left = self.listed_cap - self.listed.len();
+        let needed = if self.listed.is_empty() { usize::MAX } else { left.saturating_mul(self.leaves).div_ceil(self.listed.len()) };
+        needed.min(SITEMAPS_WIDTH).min(self.spec.concurrency)
+    }
+
+    /// The next sitemap to ask for, and its place in their order.
+    fn take_sitemap(&mut self) -> Option<(usize, String)> {
+        if let Some(again) = self.sitemap_again.pop_front() {
+            return Some(again);
+        }
+        if self.maps_sent - self.maps_in >= self.sitemaps_width() {
             return None;
         }
-        let mut url = self.sitemap_again.take();
-        while url.is_none() && self.sitemap_at < self.sitemaps.len() {
+        while self.sitemap_at < self.sitemaps.len() {
             if self.sitemaps_read.len() >= SITEMAPS_MAX {
-                self.cut_short = true;
+                // Those on their way may still have all that is wanted.
+                self.cut_short |= self.maps_out == 0;
                 return None;
             }
             let raw = self.sitemaps[self.sitemap_at].clone();
@@ -635,16 +667,48 @@ impl Crawl {
             let u = without_login(raw.trim());
             let valid = Url::parse(&u).is_ok_and(|p| is_web(&p));
             if valid && self.sitemaps_read.insert(u.clone()) {
-                url = Some(u);
+                self.maps_sent += 1;
+                return Some((self.maps_sent - 1, u));
             }
         }
-        let url = url?;
-        let left = if self.search_until_ms == 0 { SITEMAP_TIMEOUT_MS } else { self.search_until_ms.saturating_sub(now_ms) };
+        None
+    }
+
+    /// What to do about the sitemaps, or `None` when it is time for the pages. A sitemap that is still on
+    /// its way then is of no use any more.
+    fn next_sitemap(&mut self, now_ms: u64) -> Option<Step> {
+        if self.listed.len() >= self.listed_cap || self.refusals >= REFUSALS_MAX {
+            return None;
+        }
+        if self.paused_until_ms > now_ms {
+            return Some(Step::Wait { ms: self.paused_until_ms - now_ms });
+        }
+        let next = self.take_sitemap();
+        if next.is_none() && self.maps_out == 0 {
+            return None;
+        }
+        let left = if self.search_until_ms == 0 { u64::MAX } else { self.search_until_ms.saturating_sub(now_ms) };
         if left == 0 {
             self.cut_short = true;
             return None;
         }
-        Some(self.site_task(url, Purpose::Sitemap, left.min(SITEMAP_TIMEOUT_MS), false))
+        let Some((index, url)) = next else {
+            return Some(if left == u64::MAX { Step::Busy } else { Step::Wait { ms: left } });
+        };
+        self.maps_out += 1;
+        Some(Step::Fetch(Task { index, ..self.site_task(url, Purpose::Sitemap, left.min(SITEMAP_TIMEOUT_MS), false) }))
+    }
+
+    /// Takes a sitemap that came, and reads those whose turn it is.
+    fn sitemap_came(&mut self, index: usize, s: Sitemap, now_ms: u64) {
+        if self.stage != Stage::Sitemaps {
+            return;
+        }
+        self.maps_early.insert(index, s);
+        while let Some(s) = self.maps_early.remove(&self.maps_in) {
+            self.maps_in += 1;
+            self.read(s, now_ms);
+        }
     }
 
     /// A task for a file about the site.
@@ -766,22 +830,21 @@ impl Crawl {
 
     /// What to do now. Call it until it stops answering `Fetch`.
     pub fn next(&mut self, now_ms: u64) -> Step {
-        if self.stage == Stage::Robots || self.stage == Stage::Sitemaps {
+        if self.stage == Stage::Robots {
             if self.active > 0 {
                 return Step::Busy;
             }
             if self.paused_until_ms > now_ms {
                 return Step::Wait { ms: self.paused_until_ms - now_ms };
             }
-            let task = if self.stage == Stage::Robots {
-                Some(self.site_task(format!("{}/robots.txt", self.origin()), Purpose::Robots, ROBOTS_TIMEOUT_MS, true))
-            } else {
-                self.next_sitemap(now_ms)
-            };
-            if let Some(t) = task {
-                self.active = 1;
-                return Step::Fetch(t);
+            self.active = 1;
+            return Step::Fetch(self.site_task(format!("{}/robots.txt", self.origin()), Purpose::Robots, ROBOTS_TIMEOUT_MS, true));
+        }
+        if self.stage == Stage::Sitemaps {
+            if let Some(step) = self.next_sitemap(now_ms) {
+                return step;
             }
+            self.maps_early.clear();
             self.start_pages();
         }
         if self.stage == Stage::Done {
@@ -840,12 +903,18 @@ impl Crawl {
         Step::Done
     }
 
+    /// How many tasks like this are on their way. Sitemaps have a count of their own, because the pages
+    /// do not wait for those that came too late.
+    fn out(&mut self, purpose: Purpose) -> &mut usize {
+        if purpose == Purpose::Sitemap { &mut self.maps_out } else { &mut self.active }
+    }
+
     /// Takes a result. Answers whether the page counts, which it does not when the job was stopped.
     pub fn landed(&mut self, task: &Task, got: Landed, now_ms: u64) -> bool {
-        if self.stage == Stage::Done || self.active == 0 {
+        if self.stage == Stage::Done || *self.out(task.purpose) == 0 {
             return false;
         }
-        self.active -= 1;
+        *self.out(task.purpose) -= 1;
         match task.purpose {
             Purpose::Robots => {
                 let r = match got {
@@ -871,9 +940,8 @@ impl Crawl {
                 return false;
             }
             Purpose::Sitemap => {
-                if let Landed::Sitemap(s) = got {
-                    self.read(s, now_ms);
-                }
+                let s = if let Landed::Sitemap(s) = got { s } else { Sitemap::default() };
+                self.sitemap_came(task.index, s, now_ms);
                 return false;
             }
             Purpose::Page => {}
@@ -920,7 +988,7 @@ impl Crawl {
     /// then fetches nothing until that is over, and asks for the same thing again. If it does not, hand in
     /// what came with `landed`. Pages of a batch are on many sites, and one does not hold up the others.
     pub fn put_off(&mut self, task: &Task, wait_ms: u64, now_ms: u64) -> bool {
-        if self.stage == Stage::Done || self.active == 0 || self.kind == Kind::Batch {
+        if self.stage == Stage::Done || *self.out(task.purpose) == 0 || self.kind == Kind::Batch {
             return false;
         }
         let page = task.purpose == Purpose::Page;
@@ -937,7 +1005,7 @@ impl Crawl {
             self.refusals += 1;
             if page {
                 self.stops[task.index].refused = true;
-            } else {
+            } else if task.purpose == Purpose::Robots || self.stage == Stage::Sitemaps {
                 self.told.push(format!(
                     "{} asks for a longer pause than newscrawler makes ({} s in all), so it was not read.",
                     clip(&task.url),
@@ -951,10 +1019,10 @@ impl Crawl {
         if more >= 1000 {
             self.told.push(format!("The site asks for a pause, so nothing is fetched for {} s.", (until - now_ms).div_ceil(1000)));
         }
-        self.active -= 1;
+        *self.out(task.purpose) -= 1;
         match task.purpose {
             Purpose::Robots => {}
-            Purpose::Sitemap => self.sitemap_again = Some(task.url.clone()),
+            Purpose::Sitemap => self.sitemap_again.push_back((task.index, task.url.clone())),
             Purpose::Page => {
                 self.next_at_ms = now_ms.saturating_add(self.delay_ms());
                 self.stops[task.index].put_off += 1;
@@ -992,6 +1060,7 @@ impl Crawl {
         if !s.urls.is_empty() {
             self.refusals = 0;
         }
+        self.leaves += usize::from(!s.is_index);
         let choosy = self.is_choosy();
         let most = if choosy { SITEMAP_URLS.max(self.listed_cap) } else { usize::MAX };
         self.cut_short |= s.urls.len() > most;

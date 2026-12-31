@@ -154,6 +154,7 @@ What you may notice:
 
 - **The program is called `newscrawler`**, not `fcb`. So its variables are `NEWSCRAWLER_CA_FILE` and `NEWSCRAWLER_KEYCHAIN`, and the journal of a crawl is `.newscrawler-crawl-….jsonl`: `--resume` does not go on with a crawl that `fcb` began.
 - **TLS 1.2 is on.** The original leaves it off because its own client for it has had no audit. rustls is used here, so `--tls12` is accepted and changes nothing.
+- **Sitemaps are read faster.** `crawl` and `map` fetch up to 4 of them at once. A site whose robots.txt has a Crawl-delay still gets one request at a time.
 - **PDF and Office files can come out differently** in headings, tables and spacing. A line that is alone in a PDF becomes a heading.
 - **Sites see `Newscrawler`**, not `FirecrawlBlood`, and a robots.txt group for `newscrawler` is the one that counts. Without one, groups for Firecrawl's crawlers can still forbid pages, but not allow them.
 - **Error texts of the network** have other words. The codes are the same.

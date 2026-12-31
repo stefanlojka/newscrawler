@@ -437,6 +437,100 @@ fn a_search_ends_after_50_sitemaps_or_ten_seconds_and_says_so() {
     assert_eq!(slow.links("guide").len(), 4);
 }
 
+/// Everything a job asks for before any of it comes.
+fn asked_now(c: &mut Crawl) -> Vec<Task> {
+    std::iter::from_fn(|| if let Step::Fetch(t) = c.next(0) { Some(t) } else { None }).collect()
+}
+
+/// `c`, after it has read robots.txt, the index and the first sitemap, each of which is fetched alone.
+fn past_the_first_sitemap(mut c: Crawl, site: &Site) -> Crawl {
+    for path in ["/robots.txt", "/sitemap.xml", "/s0.xml"] {
+        let asked = asked_now(&mut c);
+        assert_eq!(asked.iter().map(|t| short(&t.url)).collect::<Vec<_>>(), [path]);
+        c.landed(&asked[0], answer(site, &asked[0]), 0);
+    }
+    c
+}
+
+#[test]
+fn sitemaps_are_fetched_side_by_side_and_read_in_their_order() {
+    let site = many_sitemaps(12);
+    let map = || Crawl::map(MapSpec { limit: 100, ..map_spec() }).unwrap();
+    let mut one_by_one = map();
+    sitemaps_read(&mut one_by_one, &site);
+    let mut c = past_the_first_sitemap(map(), &site);
+    let mut widest = 0;
+    loop {
+        let mut asked = asked_now(&mut c);
+        if asked.is_empty() {
+            break;
+        }
+        widest = widest.max(asked.len());
+        // The last one that was asked for comes first.
+        while let Some(t) = asked.pop() {
+            c.landed(&t, answer(&site, &t), 0);
+        }
+    }
+    let links = c.links("");
+    assert!(c.is_done() && widest == 4 && links.len() == 100);
+    assert_eq!(links, one_by_one.links(""));
+}
+
+#[test]
+fn no_more_sitemaps_are_asked_for_than_the_limit_or_the_site_allows() {
+    let site = many_sitemaps(12);
+    let asked = |spec| asked_now(&mut past_the_first_sitemap(new(spec), &site)).len();
+    // 4 times the limit are listed, and each sitemap has 10.
+    assert_eq!(asked(CrawlSpec { limit: 5, ..spec() }), 1);
+    assert_eq!(asked(CrawlSpec { limit: 6, ..spec() }), 2);
+    assert_eq!(asked(CrawlSpec { limit: 100, ..spec() }), 4);
+    assert_eq!(asked(CrawlSpec { concurrency: 1, ..spec() }), 1);
+    assert_eq!(asked(CrawlSpec { delay_ms: 100, ..spec() }), 1);
+}
+
+#[test]
+fn pages_do_not_wait_for_a_sitemap_that_is_not_needed_any_more() {
+    let site = many_sitemaps(12);
+    // 32 are wanted. The first sitemap had ten, so that takes three more.
+    let mut c = past_the_first_sitemap(new(CrawlSpec { limit: 8, concurrency: 3, ..spec() }), &site);
+    let maps = asked_now(&mut c);
+    assert_eq!(maps.len(), 3);
+    c.landed(&maps[0], answer(&site, &maps[0]), 0);
+    assert!(asked_now(&mut c).is_empty());
+    // This one has more than the others, so the third is not needed.
+    let mut big = String::from("<urlset>");
+    (0..30).for_each(|i| big += &format!("<loc>https://e.com/big/{i}</loc>"));
+    c.landed(&maps[1], Landed::Sitemap(read_sitemap(&big)), 0);
+    let pages = asked_now(&mut c);
+    assert!(pages.len() == 3 && pages.iter().all(|t| t.purpose == Purpose::Page));
+    // The late one changes nothing, whether it comes or asks for a pause.
+    let before = c.found();
+    assert!(c.put_off(&maps[2], 1000, 0) && c.told.len() == 1);
+    assert!(!c.landed(&maps[2], answer(&site, &maps[2]), 0) && c.found() == before);
+    for t in &pages {
+        c.landed(t, answer(&site, t), 0);
+    }
+    drive(&mut c, &site, 1);
+    assert!(c.is_done());
+}
+
+#[test]
+fn a_sitemap_that_is_put_off_keeps_its_turn() {
+    let site = many_sitemaps(4);
+    let map = || Crawl::map(MapSpec { limit: 100, ..map_spec() }).unwrap();
+    let mut whole = map();
+    sitemaps_read(&mut whole, &site);
+    let mut c = past_the_first_sitemap(map(), &site);
+    let maps = asked_now(&mut c);
+    assert_eq!(maps.len(), 3);
+    assert!(c.put_off(&maps[0], 1000, 0));
+    c.landed(&maps[2], answer(&site, &maps[2]), 0);
+    c.landed(&maps[1], answer(&site, &maps[1]), 0);
+    assert!(waits(c.next(0), 1000));
+    drive(&mut c, &site, 1);
+    assert_eq!(c.links(""), whole.links(""));
+}
+
 #[test]
 fn the_home_page_with_and_without_its_slash_is_one_page() {
     let pages = site_of(&[

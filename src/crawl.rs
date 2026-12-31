@@ -270,23 +270,37 @@ pub async fn run_crawl(tools: &Tools, crawl: Crawl, strict: bool, as_json: bool,
     }
 }
 
-/// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
+/// Runs a map. Adds to `warnings` why its page could not be read.
 pub async fn run_map(tools: &Tools, mut crawl: Crawl, search: &str, warnings: &mut Vec<String>, aloud: bool) -> Vec<String> {
     let spec = Arc::new(ScrapeSpec::default());
     let started = Instant::now();
     let now = || started.elapsed().as_millis() as u64;
     let say = |c: &mut Crawl| if aloud { say_lines(c) } else { c.told.clear() };
+    let mut tasks: JoinSet<(Task, Brought)> = JoinSet::new();
     loop {
-        match crawl.next(now()) {
+        let wait = match crawl.next(now()) {
             Step::Fetch(t) => {
-                let b = run_task(tools, &t, &spec, true).await;
+                let (tools, spec) = (tools.clone(), spec.clone());
+                tasks.spawn(async move {
+                    let b = run_task(&tools, &t, &spec, true).await;
+                    (t, b)
+                });
+                continue;
+            }
+            Step::Wait { ms } => Some(Duration::from_millis(ms)),
+            Step::Busy => None,
+            Step::Done => break,
+        };
+        tokio::select! {
+            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                let (t, b) = done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
                 if b.pause_ms == 0 || !crawl.put_off(&t, b.pause_ms, now()) {
                     crawl.landed(&t, b.landed, now());
                 }
                 say(&mut crawl);
             }
-            Step::Wait { ms } => tokio::time::sleep(Duration::from_millis(ms)).await,
-            Step::Busy | Step::Done => break,
+            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+            else => break,
         }
     }
     warnings.extend(crawl.errors.iter().map(|e| format!("{} could not be read, so its links are missing: {}", e.url, e.error)));

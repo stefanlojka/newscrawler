@@ -33,7 +33,7 @@ usage:
                           [--include-tags TAGS] [--exclude-tags TAGS] [--no-same-page-links]
                           [--header 'Name: value']... [--timeout MS] [--concurrency 16]
   newscrawler crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--include REGEX]...
-                          [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency N]
+                          [--exclude REGEX]... [--no-sitemap] [--delay SECONDS] [--concurrency 8]
                           [--out DIR [--resume]] [--ignore-robots] and the page options of scrape
   newscrawler map <url>   [--limit N] [--search TEXT] [--entire-domain] [--include REGEX]...
                           [--exclude REGEX]... [--no-sitemap] [--ignore-robots]
