@@ -13,32 +13,36 @@ pub struct Faults {
     left: AtomicU64,
     /// How often in a row each operation is denied first, as Windows does while a file is held open.
     denied: u64,
-    denials: AtomicU64,
+    /// By thread, because several rename at once and each tries again on its own.
+    denials: Mutex<HashMap<std::thread::ThreadId, u64>>,
     lock: Option<ErrorKind>,
+    /// How long each rename takes.
+    slow: Duration,
 }
 
 impl Default for Faults {
     fn default() -> Self {
-        Faults { left: AtomicU64::new(u64::MAX), denied: 0, denials: AtomicU64::new(0), lock: None }
+        Faults { left: AtomicU64::new(u64::MAX), denied: 0, denials: Mutex::default(), lock: None, slow: Duration::ZERO }
     }
 }
 
 impl Faults {
     fn denies(&self) -> bool {
-        if self.denials.load(Ordering::SeqCst) < self.denied {
-            self.denials.fetch_add(1, Ordering::SeqCst);
-            return true;
-        }
-        self.denials.store(0, Ordering::SeqCst);
-        false
+        let mut all = self.denials.lock().unwrap();
+        let n = all.entry(std::thread::current().id()).or_default();
+        *n = if *n < self.denied { *n + 1 } else { 0 };
+        *n > 0
     }
 
     pub fn next(&self) -> io::Result<()> {
-        if self.left.load(Ordering::SeqCst) <= 1 {
-            return Err(ErrorKind::BrokenPipe.into());
+        let mut n = self.left.load(Ordering::SeqCst);
+        while n > 1 {
+            match self.left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Ok(()),
+                Err(now) => n = now,
+            }
         }
-        self.left.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
+        Err(ErrorKind::BrokenPipe.into())
     }
 
     pub fn at_edge(&self) -> bool {
@@ -46,6 +50,7 @@ impl Faults {
     }
 
     pub fn rename(&self) -> io::Result<()> {
+        std::thread::sleep(self.slow);
         if self.denies() { Err(ErrorKind::PermissionDenied.into()) } else { Ok(()) }
     }
 
@@ -245,7 +250,7 @@ fn sorted_texts(files: &Files) -> Vec<&String> {
 
 /// Stops a crawl at each of its operations, and goes on with it. `before` are the pages of the run
 /// before that one, which left some that couldn't be had.
-fn stop_everywhere(site: &Pages, before: Option<&Pages>, width: usize, last_first: bool, same_order: bool) {
+fn stop_everywhere(site: &Pages, before: Option<&Pages>, width: usize, last_first: bool, same_order: bool, slow: Duration) {
     let way = |resume| Way { width, last_first, resume, ..Way::default() };
     let dir = Dir::new();
     crawl_into(&dir, site, way(false)).unwrap();
@@ -257,7 +262,7 @@ fn stop_everywhere(site: &Pages, before: Option<&Pages>, width: usize, last_firs
         if let Some(b) = before {
             crawl_into(&dir, b, way(false)).unwrap();
         }
-        let faults = Faults { left: AtomicU64::new(at), ..Faults::default() };
+        let faults = Faults { left: AtomicU64::new(at), slow, ..Faults::default() };
         let first = crawl_into(&dir, site, Way { faults, ..way(before.is_some()) });
         for (name, text) in dir.seen() {
             assert!(texts.contains(&&text), "{here}: {name} is not whole");
@@ -291,10 +296,24 @@ fn a_crawl_stopped_at_any_operation_goes_on_to_the_same_files_and_fetches_no_pag
         for width in 1..6 {
             s.spawn(move || {
                 for last_first in [false, true] {
-                    stop_everywhere(&listed_site(), None, width, last_first, true);
-                    stop_everywhere(&linked_site(), None, width, last_first, width == 1);
+                    stop_everywhere(&listed_site(), None, width, last_first, true, Duration::ZERO);
+                    stop_everywhere(&linked_site(), None, width, last_first, width == 1, Duration::ZERO);
                 }
             });
+        }
+    });
+}
+
+#[test]
+fn it_does_so_too_when_the_crawl_is_far_ahead_of_the_renames() {
+    let mut part = listed_site();
+    part.pages.retain(|(p, _)| !matches!(*p, "/x/y" | "/X/y"));
+    let slow = Duration::from_millis(1);
+    std::thread::scope(|s| {
+        for (width, last_first) in [(1, false), (4, true)] {
+            let part = &part;
+            s.spawn(move || stop_everywhere(&listed_site(), None, width, last_first, true, slow));
+            s.spawn(move || stop_everywhere(&listed_site(), Some(part), width, last_first, true, slow));
         }
     });
 }
@@ -305,7 +324,7 @@ fn so_does_one_that_goes_on_with_a_crawl_whose_pages_failed_which_gives_others_n
     part.pages.retain(|(p, _)| !matches!(*p, "/x/y" | "/X/y"));
     for width in 1..6 {
         for last_first in [false, true] {
-            stop_everywhere(&listed_site(), Some(&part), width, last_first, true);
+            stop_everywhere(&listed_site(), Some(&part), width, last_first, true, Duration::ZERO);
         }
     }
 }

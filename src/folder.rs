@@ -15,6 +15,8 @@
 //!
 //! A page is first written as `.newscrawler-crawl-e.com-<index>.md`, then its line, and then it gets its name.
 //! So whenever the program ends, a page with a line is whole, under its old name or its new one.
+//! The crawl does not wait for the new names (see `Movers`), but a page gets no other line before it has
+//! the name that its last one gives it.
 //! No name is read from the journal, only numbers, so it can't point out of the folder.
 
 use crate::api::{self, Crawl, Fields, Note, quoted};
@@ -22,11 +24,13 @@ use crate::cloud::text_at;
 use crate::crawl::{CrawlPage, file_name_for, slug_of};
 use crate::text::{one_line, why};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MARK: &str = ".newscrawler-crawl-";
@@ -267,7 +271,7 @@ impl Kept {
 #[derive(Default)]
 struct Plan {
     lines: String,
-    moves: Vec<(PathBuf, PathBuf)>,
+    moves: Vec<Move>,
 }
 
 impl Plan {
@@ -295,6 +299,100 @@ impl Plan {
             Note::Kept { index } => o.number("page", *index as u64),
         }
         self.line(&o);
+    }
+}
+
+/// How many files are renamed at once.
+const MOVERS: usize = 4;
+
+/// A file's path before and after.
+type Move = (PathBuf, PathBuf);
+
+/// Threads that rename files while the crawl goes on. macOS looks into every new Markdown file when it
+/// is renamed, which takes milliseconds, and the crawl would fetch nothing meanwhile.
+struct Movers {
+    /// `None` once no more will come.
+    jobs: Option<Sender<Move>>,
+    /// How each rename went.
+    done: Receiver<Result<(), Unsaved>>,
+    threads: Vec<JoinHandle<()>>,
+    /// How many renames are under way, and the names they are about, in lower case, because some systems
+    /// take A for a.
+    under_way: usize,
+    names: HashSet<String>,
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+impl Movers {
+    fn new(at: &Arc<Folder>) -> Movers {
+        let (jobs, todo) = channel::<Move>();
+        let (tell, done) = channel();
+        let todo = Arc::new(Mutex::new(todo));
+        let work = |_| {
+            let (at, todo, tell) = (at.clone(), todo.clone(), tell.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let next = todo.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    let Ok((from, to)) = next else { return };
+                    if tell.send(at.rename(&from, &to).map_err(|e| unsaved(&to, &e))).is_err() {
+                        return;
+                    }
+                }
+            })
+        };
+        Movers { jobs: Some(jobs), done, threads: (0..MOVERS).map(work).collect(), under_way: 0, names: HashSet::new() }
+    }
+
+    fn is_busy_with(&self, (from, to): &Move) -> bool {
+        self.under_way > 0 && (self.names.contains(&path_key(from)) || self.names.contains(&path_key(to)))
+    }
+
+    fn came(&mut self, one: Result<(), Unsaved>) -> Result<(), Unsaved> {
+        self.under_way -= 1;
+        if self.under_way == 0 {
+            self.names.clear();
+        }
+        one
+    }
+
+    /// Says what went wrong with those that are done, without waiting for the others.
+    fn look(&mut self) -> Result<(), Unsaved> {
+        while let Ok(one) = self.done.try_recv() {
+            self.came(one)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until all are done.
+    fn wait(&mut self) -> Result<(), Unsaved> {
+        while self.under_way > 0 {
+            let one = self.done.recv().unwrap_or_else(|_| Err(Unsaved("the pages can't be renamed any more".into())));
+            self.came(one)?;
+        }
+        Ok(())
+    }
+
+    /// Renames a file soon, or after all others when one of them has to do with it.
+    fn start(&mut self, m: Move) -> Result<(), Unsaved> {
+        if self.is_busy_with(&m) {
+            self.wait()?;
+        }
+        self.names.extend([path_key(&m.0), path_key(&m.1)]);
+        self.under_way += 1;
+        // Without its threads, `wait` says so.
+        self.jobs.as_ref().map(|j| j.send(m));
+        Ok(())
+    }
+}
+
+impl Drop for Movers {
+    /// What was begun is finished: the journal has it already.
+    fn drop(&mut self) {
+        self.jobs = None;
+        self.threads.drain(..).for_each(|t| _ = t.join());
     }
 }
 
@@ -394,14 +492,19 @@ impl Contents {
         }
     }
 
-    /// Writes the plan's lines, and then renames.
-    fn carry_out(&mut self, plan: Plan, at: &Folder, journal: &mut File) -> Result<(), Unsaved> {
+    /// Writes the plan's lines, and then has the files renamed. The lines wait for earlier renames of the
+    /// same files: a line tells only of the last name before, where the file has to be by then.
+    fn carry_out(&mut self, plan: Plan, at: &Folder, journal: &mut File, movers: &mut Movers) -> Result<(), Unsaved> {
+        movers.look()?;
+        if plan.moves.iter().any(|m| movers.is_busy_with(m)) {
+            movers.wait()?;
+        }
         if !plan.lines.is_empty() {
             let wrote = journal.seek(SeekFrom::Start(self.end)).and_then(|_| at.write(journal, plan.lines.as_bytes()));
             wrote.map_err(|e| unsaved(&at.journal(), &e))?;
             self.end += plan.lines.len() as u64;
         }
-        plan.moves.iter().try_for_each(|(from, to)| at.rename(from, to).map_err(|e| unsaved(to, &e)))
+        plan.moves.into_iter().try_for_each(|m| movers.start(m))
     }
 
     /// Takes back one line. Answers whether it is one that this crawl can have written.
@@ -546,6 +649,7 @@ pub struct Shelf {
     pub at: Arc<Folder>,
     journal: File,
     contents: Contents,
+    movers: Movers,
 }
 
 impl Shelf {
@@ -608,9 +712,12 @@ impl Shelf {
         // Whatever stood after the lines that count goes.
         let cut = at.may().and_then(|()| journal.set_len(contents.end));
         cut.map_err(|e| refused(1, format!("{}: {}", at.journal().display(), why(&e))))?;
-        contents.carry_out(plan, &at, &mut journal).map_err(|Unsaved(why)| refused(1, why))?;
+        let at = Arc::new(at);
+        let mut movers = Movers::new(&at);
+        let began = contents.carry_out(plan, &at, &mut journal, &mut movers).and_then(|()| movers.wait());
+        began.map_err(|Unsaved(why)| refused(1, why))?;
         contents.sweep(&at);
-        Ok(Some(Shelf { at: Arc::new(at), journal, contents }))
+        Ok(Some(Shelf { at, journal, contents, movers }))
     }
 
     /// Follows the crawl, after each fetch, with the page that it brought.
@@ -627,10 +734,11 @@ impl Shelf {
             // A page before it is still to come, so its number may change. Until then it has the
             // likely one, unless a file has that name.
             let n = c.place(s.pages[k].index) + 1;
-            let free = fs::symlink_metadata(at.page(&s.pages[k].url, n)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+            let url = &s.pages[k].url;
+            let free = !s.names.contains_key(&name_key(url, n)) && fs::symlink_metadata(at.page(url, n)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
             if free { s.give(k, n, at, &mut plan) } else { s.note(k, &mut plan) }
         }
-        s.carry_out(plan, at, &mut self.journal)
+        s.carry_out(plan, at, &mut self.journal, &mut self.movers)
     }
 
     /// The pages it kept, in their order, once the crawl is over.
@@ -640,7 +748,8 @@ impl Shelf {
         c.notes.drain(..).for_each(|n| plan.note(&n));
         // What didn't come by now doesn't count.
         s.pass(c.found(), &self.at, &mut plan);
-        s.carry_out(plan, &self.at, &mut self.journal)?;
+        s.carry_out(plan, &self.at, &mut self.journal, &mut self.movers)?;
+        self.movers.wait()?;
         let kept = (0..s.at.len()).filter_map(|i| s.find(i)).map(|k| &s.pages[k]);
         Ok(kept.map(|p| CrawlPage { url: p.url.clone(), title: p.title.clone(), order: p.index, ..CrawlPage::default() }).collect())
     }
