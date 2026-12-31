@@ -54,7 +54,7 @@ pub fn search_of(topic: &str) -> Search {
 pub async fn of_topic(tools: &Tools, w: &Wish, sources: &[Source], span: &Span, tz: &TimeZone) -> Result<String, String> {
     eprintln!("Searching a news archive and {} feeds...", sources.len());
     let archive = Archive::new(&tools.web, env("NEWSCRAWLER_NEWS_API"));
-    let (found, partly) = find_by_words(tools, sources, &archive, &[search_of(&w.topic)], span).await;
+    let (found, partly) = find_by_words(tools, sources, &archive, &[search_of(&w.topic)], span, std::future::pending()).await;
     let mut all = each_article_once(found);
     all.retain(|a| a.at.is_some_and(|t| span.holds(t)));
     let (label, topic) = (span.label(tz), line(&w.topic));

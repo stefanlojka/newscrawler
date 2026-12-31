@@ -8,8 +8,9 @@ use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use serde_json::Value;
+use std::sync::Mutex;
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 use url::Url;
 
 const API: &str = "https://api.gdeltproject.org/api/v2/doc/doc";
@@ -158,15 +159,18 @@ pub struct Archive<'a> {
     /// Another address of the service, for tests.
     pub api: Option<String>,
     pub pace: Duration,
+    pub silence: Duration,
 }
 
 /// The archive is one of several sources, so nobody waits longer for it.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How long it may be silent once the others have found something. Between two answers is `PACE`.
+const SILENCE: Duration = Duration::from_secs(12);
 
 impl<'a> Archive<'a> {
     pub fn new(web: &'a Web, api: Option<String>) -> Archive<'a> {
-        let pace = if api.is_some() { Duration::from_millis(10) } else { PACE };
-        Archive { web, api, pace }
+        let (pace, silence) = if api.is_some() { (Duration::from_millis(10), Duration::from_secs(1)) } else { (PACE, SILENCE) };
+        Archive { web, api, pace, silence }
     }
 
     fn address(&self, query: &str, span: &Span) -> Option<String> {
@@ -193,7 +197,7 @@ impl<'a> Archive<'a> {
 
     /// Looks for each of `searches` in each part of `span`, one after the other. A service that is busy
     /// is asked once more, after a longer pause, and then left alone.
-    async fn find_all(&self, searches: &[Search], span: &Span, found: &mut Found) {
+    async fn find_all(&self, searches: &[Search], span: &Span, found: &mut Found, heard: &Mutex<Instant>) {
         let mut asked = false;
         for query in searches.iter().filter_map(Search::query) {
             for part in span.parts() {
@@ -212,7 +216,10 @@ impl<'a> Archive<'a> {
                     answer = self.ask(&url).await;
                 }
                 match answer {
-                    Ok(articles) => found.articles.extend(articles),
+                    Ok(articles) => {
+                        found.articles.extend(articles);
+                        *heard.lock().expect("no thread panics with it") = Instant::now();
+                    }
                     Err(No::Refused(why)) => {
                         eprintln!("warning: the news archive did not take a search: {why}");
                         found.partly = true;
@@ -228,11 +235,26 @@ impl<'a> Archive<'a> {
         }
     }
 
-    pub async fn find(&self, searches: &[Search], span: &Span) -> Found {
+    /// What the archive has. When `others` ends, they have found something, and a silent archive is not
+    /// waited for any longer.
+    pub async fn find(&self, searches: &[Search], span: &Span, others: impl Future<Output = ()>) -> Found {
         let mut found = Found::default();
-        if tokio::time::timeout(PATIENCE, self.find_all(searches, span, &mut found)).await.is_err() {
-            found.partly = true;
-        }
+        let heard = Mutex::new(Instant::now());
+        let silent = async {
+            others.await;
+            loop {
+                let until = *heard.lock().expect("no thread panics with it") + self.silence;
+                if until <= Instant::now() {
+                    break;
+                }
+                sleep_until(until).await;
+            }
+        };
+        let all = tokio::select! {
+            r = tokio::time::timeout(PATIENCE, self.find_all(searches, span, &mut found, &heard)) => r.is_ok(),
+            () = silent => false,
+        };
+        found.partly |= !all;
         found
     }
 }

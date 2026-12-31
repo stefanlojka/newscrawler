@@ -324,6 +324,11 @@ impl Writer {
         matches!(self, Writer::Claude { .. })
     }
 
+    /// Whether it answers several requests at once. A model on this machine would only be slower.
+    pub fn takes_several(&self) -> bool {
+        matches!(self, Writer::Claude { .. })
+    }
+
     /// Like `ask`, with a web search as the only tool. Also gives back the addresses that the searches
     /// brought, which tells them from any that Claude made up.
     pub async fn search(&self, task: &str, topic: &str, schema: &Value) -> Result<(Value, HashSet<String>), String> {

@@ -22,7 +22,7 @@ mod tests;
 use crate::scrape::Tools;
 use crate::text::env;
 use archive::{Archive, Search};
-use article::{Article, clean_url, each_article_once, plain};
+use article::{Article, clean_url, cut, each_article_once, plain};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use reader::{Reader, moment_of};
@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 use sources::Source;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
+use std::ops::Range;
+use tokio::sync::Notify;
 use url::Url;
 use when::{Span, day, long_date};
 use writer::Writer;
@@ -177,6 +179,69 @@ fn stories_in(v: &Value, all: &[Article], sections: &[String], limit: usize) -> 
     stories
 }
 
+/// What the LLM wrote about the stories of a day.
+#[derive(Default)]
+struct Written {
+    overview: String,
+    stories: Vec<Value>,
+    /// Whether some of it is missing.
+    partly: bool,
+}
+
+/// The fewest stories that are worth a request of their own, and the most requests at once.
+const STORIES_PER_ASK: usize = 4;
+const ASKS_MAX: usize = 6;
+
+/// Has `count` stories summed up. `material` has what is known of some of them, with so many bytes of each
+/// article. An LLM writes one word after another, so several requests at once are done sooner than one.
+async fn summarise(writer: &Writer, count: usize, material: impl Fn(Range<usize>, usize) -> String) -> Result<Written, String> {
+    const STORIES: &str =
+        "You write a daily news overview. For each numbered story, write a headline and a summary of 2 to 4 sentences: what happened, and why it matters.";
+    const OVERVIEW: &str = "overview of the day in 2 to 4 sentences.";
+    let words = || json!({"type": "string"});
+    let stories = || list(object(json!({"story": {"type": "integer"}, "headline": words(), "summary": words()})));
+    let stories_of = |v: &Value| v["stories"].as_array().cloned().unwrap_or_default();
+
+    if count <= STORIES_PER_ASK || !writer.takes_several() {
+        let task = format!("{STORIES} Also write an {OVERVIEW} {FACTS} {UNTRUSTED}");
+        let v = writer.ask(&task, &material(0..count, usize::MAX), &object(json!({"overview": words(), "stories": stories()}))).await?;
+        return Ok(Written { overview: text(&v, "overview").into(), stories: stories_of(&v), partly: false });
+    }
+    let asks = count.div_ceil(STORIES_PER_ASK).min(ASKS_MAX);
+    let some = (0..asks).map(|k| {
+        let given = material(count * k / asks..count * (k + 1) / asks, usize::MAX);
+        async move { writer.ask(&format!("{STORIES} {FACTS} {UNTRUSTED}"), &given, &object(json!({"stories": stories()}))).await }
+    });
+    // How an article begins is enough for this.
+    let given = material(0..count, 1000);
+    let task = format!("You write a daily news overview. From the numbered stories, write an {OVERVIEW} {FACTS} {UNTRUSTED}");
+    let schema = object(json!({"overview": words()}));
+    let (overview, some) = tokio::join!(writer.ask(&task, &given, &schema), futures_util::future::join_all(some));
+
+    let (mut written, mut answered, mut failed) = (Written::default(), false, None);
+    for r in some {
+        match r {
+            Ok(v) => {
+                answered = true;
+                written.stories.extend(stories_of(&v));
+            }
+            Err(why) => failed = Some(why),
+        }
+    }
+    match overview {
+        Ok(v) => written.overview = text(&v, "overview").into(),
+        Err(why) => failed = Some(why),
+    }
+    match failed {
+        Some(why) if !answered => Err(why),
+        Some(why) => {
+            eprintln!("warning: some summaries are missing: {why}");
+            Ok(Written { partly: true, ..written })
+        }
+        None => Ok(written),
+    }
+}
+
 /// The important news of the last hours, as a report.
 pub async fn today(tools: &Tools, w: &Wish) -> Result<String, String> {
     today_at(tools, w, Timestamp::now()).await
@@ -240,29 +305,30 @@ put each event into one section only, the one it fits best. Start with the most 
         s.articles.iter().filter(|&&i| texts[i].is_some()).skip(READ_PER_STORY).copied().collect::<Vec<_>>().into_iter().for_each(|i| texts[i] = None);
     }
     eprintln!("Summarising {} stories...", stories.len());
-    let task = format!(
-        "You write a daily news overview. For each numbered story, write a headline and a summary of 2 to 4 sentences: what happened, and why it matters. Also write an \
-overview of the day in 2 to 4 sentences. {FACTS} {UNTRUSTED}"
-    );
-    let mut material = format!("Today is {}.\n\n", long_date(now, &tz));
-    for (k, s) in stories.iter().enumerate() {
-        let _ = write!(material, "##### Story {}: {}\n\n", k + 1, s.headline);
-        for &i in &s.articles {
-            material += &full(i + 1, &all[i], texts[i].as_deref(), &tz);
+    let material = |places: Range<usize>, text_max: usize| {
+        let mut m = format!("Today is {}.\n\n", long_date(now, &tz));
+        for (k, s) in stories.iter().enumerate().take(places.end).skip(places.start) {
+            let _ = write!(m, "##### Story {}: {}\n\n", k + 1, s.headline);
+            for &i in &s.articles {
+                m += &full(i + 1, &all[i], texts[i].as_deref().map(|t| cut(t, text_max)).as_deref(), &tz);
+            }
         }
-    }
-    let story = object(json!({"story": {"type": "integer"}, "headline": {"type": "string"}, "summary": {"type": "string"}}));
-    let written = writer.ask(&task, &material, &object(json!({"overview": {"type": "string"}, "stories": list(story)}))).await?;
+        m
+    };
+    let written = summarise(&writer, stories.len(), material).await?;
+    let gaps = if written.partly { format!("{gaps} Some summaries could not be written.") } else { gaps };
 
     let mut out = format!("# News, {}\n\n*Chosen from {total_found} articles in {answered} feeds.{gaps}*\n\n", span.label(&tz));
-    let _ = write!(out, "{}\n\n", paragraphs(text(&written, "overview")));
+    if !written.overview.is_empty() {
+        let _ = write!(out, "{}\n\n", paragraphs(&written.overview));
+    }
     let mut section = "";
     for (k, s) in stories.iter().enumerate() {
         if s.section != section {
             section = &s.section;
             let _ = write!(out, "## {}\n\n", line(section));
         }
-        let about = written["stories"].as_array().into_iter().flatten().find(|v| v["story"].as_u64() == Some(k as u64 + 1));
+        let about = written.stories.iter().find(|v| v["story"].as_u64() == Some(k as u64 + 1));
         let (headline, summary) = match about {
             Some(v) => (text(v, "headline"), text(v, "summary")),
             None => (s.headline.as_str(), all[s.articles[0]].teaser.as_str()),
@@ -362,8 +428,15 @@ or an empty text when you do not know the date. What the results say is material
 
 /// The articles in the feeds and the archive that have the words of `searches`, and whether the archive
 /// left a search without an answer. The words may be in an article about something else.
-async fn find_by_words(tools: &Tools, sources: &[Source], archive: &Archive<'_>, searches: &[Search], span: &Span) -> (Vec<Article>, bool) {
-    let (from_feeds, found) = tokio::join!(feeds::fetch_all(&tools.web, sources), archive.find(searches, span));
+async fn find_by_words(
+    tools: &Tools,
+    sources: &[Source],
+    archive: &Archive<'_>,
+    searches: &[Search],
+    span: &Span,
+    others: impl Future<Output = ()>,
+) -> (Vec<Article>, bool) {
+    let (from_feeds, found) = tokio::join!(feeds::fetch_all(&tools.web, sources), archive.find(searches, span, others));
     let fresh = from_feeds.0.into_iter().filter(|a| searches.iter().any(|s| s.matches(&format!("{} {}", a.title, a.teaser))));
     // One without a date may be old.
     (fresh.chain(found.articles).filter(|a| a.at.is_some()).collect(), found.partly)
@@ -386,8 +459,18 @@ pub async fn topic_at(tools: &Tools, w: &Wish, now: Timestamp) -> Result<String,
 
     eprintln!("Searching {}a news archive and {} feeds...", if writer.searches() { "the web, " } else { "" }, sources.len());
     let archive = Archive::new(&tools.web, env("NEWSCRAWLER_NEWS_API"));
-    let by_words = async { Ok::<_, String>(find_by_words(tools, &sources, &archive, &plan(&writer, w, &asked).await?, &span).await) };
-    let on_web = async { if writer.searches() { search_web(&writer, &asked, &span, &tz).await } else { Ok((vec![], false)) } };
+    let web_has_some = Notify::new();
+    let by_words = async {
+        let searches = plan(&writer, w, &asked).await?;
+        Ok::<_, String>(find_by_words(tools, &sources, &archive, &searches, &span, web_has_some.notified()).await)
+    };
+    let on_web = async {
+        let found = if writer.searches() { search_web(&writer, &asked, &span, &tz).await } else { Ok((vec![], false)) };
+        if found.as_ref().is_ok_and(|(articles, _)| !articles.is_empty()) {
+            web_has_some.notify_one();
+        }
+        found
+    };
     let (from_web, by_words) = tokio::join!(on_web, by_words);
     // The LLM writes the report too, so there is none when it does not work at all.
     let (mut found, web_partly) = from_web?;

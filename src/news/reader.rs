@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 use url::Url;
 
 const TIMEOUT_MS: u64 = 20_000;
@@ -20,6 +21,12 @@ const TIMEOUT_MS: u64 = 20_000;
 const TEXT_MAX: usize = 7000;
 /// Less than this is a notice about cookies or a subscription, not an article.
 const TEXT_MIN: usize = 500;
+
+/// How long nothing may come before the articles that are left are given up, once some are there.
+/// Some sites take a request and never answer it.
+const SILENCE: Duration = Duration::from_secs(10);
+/// The same once three quarters are there.
+const SILENCE_AT_THE_END: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub struct Reader {
@@ -62,9 +69,31 @@ impl Reader {
         None
     }
 
-    /// What `articles` say, in their order.
+    /// What `articles` say, in their order. The few whose sites are silent are not waited for.
     pub async fn read(&self, tools: &Tools, articles: &[&Article]) -> Vec<Option<Read>> {
-        futures_util::stream::iter(articles.iter().map(|a| self.text(tools, &a.url))).buffered(16).collect().await
+        let all = articles.len();
+        let mut texts = vec![None; all];
+        let one = |(i, a): (usize, &&Article)| {
+            let url = a.url.clone();
+            async move { (i, self.text(tools, &url).await) }
+        };
+        let mut coming = futures_util::stream::iter(articles.iter().enumerate().map(one)).buffer_unordered(16);
+        for done in 0..all {
+            let silence = match done {
+                0 => Duration::MAX,
+                _ if done >= all - all / 4 => SILENCE_AT_THE_END,
+                _ => SILENCE,
+            };
+            match timeout(silence, coming.next()).await {
+                Ok(Some((i, text))) => texts[i] = text,
+                Ok(None) => break,
+                Err(_) => {
+                    eprintln!("{} of {all} articles did not come in time, so only their headlines are used.", all - done);
+                    break;
+                }
+            }
+        }
+        texts
     }
 }
 

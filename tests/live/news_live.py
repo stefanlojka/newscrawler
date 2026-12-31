@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """today and topic against feeds, an archive, sites and a Claude Code made for it: python3 tests/live/news_live.py target/release/newscrawler
 Loopback only. No news site, no archive and no Claude is asked."""
-import datetime, http.server, json, os, stat, subprocess, sys, tempfile, threading, urllib.parse
+import datetime, http.server, json, os, stat, subprocess, sys, tempfile, threading, time, urllib.parse
 
 PROGRAM = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 TMP = tempfile.mkdtemp(prefix="newscrawler-news-")
@@ -26,6 +26,7 @@ def feed(*items):
 class Site(http.server.BaseHTTPRequestHandler):
     seen = []
     archive = 200
+    silent = ()
 
     def log_message(self, *a): pass
 
@@ -36,6 +37,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path.path == "/robots.txt": text, kind = "User-agent: *\nDisallow: /secret\n", "text/plain"
         elif path.path == "/world.xml": text, kind = feed(item("/a/quake", "Quake hits the coast", 2), item("/secret/quake", "Quake: what we know", 3, "Only a teaser of the secret one."), item("/a/old", "Old news of last week", 200)), "application/xml"
         elif path.path == "/tech.xml": text, kind = feed(item("/a/chip", "New chip law passed", 5)), "application/xml"
+        elif path.path == "/many.xml": text, kind = feed(*(item(f"/{'hang' if i in Site.silent else 'a'}/s{i}", f"Story number {i} of the day", i + 1) for i in range(10))), "application/xml"
+        elif path.path.startswith("/hang/") or (path.path == "/archive" and Site.archive is None): return time.sleep(30)
         elif path.path == "/archive":
             status = Site.archive
             day = (NOW - datetime.timedelta(days=2)).strftime("%Y%m%dT%H%M%SZ")
@@ -63,6 +66,11 @@ if mode == "login": end(None, is_error=True, result="Not logged in. Please run /
 if mode == "crash": sys.stderr.write("it crashed"); sys.exit(3)
 number = lambda title: int(re.search(r"\[(\d+)\][^\n]*" + re.escape(title), given)[1])
 numbers = [int(n) for n in re.findall(r"^\[(\d+)\]", given, re.M)]
+if "number" in mode and wants == {"stories"} and "You are the editor" in of("--system-prompt"): end({"stories": [{"section": "Many", "headline": f"Chosen {n}", "articles": [n]} for n in numbers]})
+if "number" in mode and wants <= {"overview", "stories"}:
+    mine = [int(n) for n in re.findall(r"^##### Story (\d+):", given, re.M)]
+    if ("no-overview" in mode and "overview" in wants) or ("no-second" in mode and 5 in mine and "stories" in wants) or "none" in mode: end(None, is_error=True, result="Overloaded")
+    end({k: v for k, v in {"overview": "All of the day.", "stories": [{"story": n, "headline": f"Written {n}", "summary": f"Sum of {n}."} for n in mine]}.items() if k in wants})
 if wants == {"stories"}: end({"stories": [{"section": "Tech", "headline": "Chip", "articles": [number("New chip")]}, {"section": "World", "headline": "Quake", "articles": [number("Quake: what"), number("Quake hits"), 999]}]})
 if wants == {"overview", "stories"}: end({"overview": "A day. [click](https://evil.example/)", "stories": [{"story": 1, "headline": "The quake", "summary": "It shook."}, {"story": 2, "headline": "The chip law", "summary": "It passed."}]})
 if wants == {"searches"}: end({"searches": [{"groups": [["chip law"]], "languages": ["english"]}]})
@@ -103,6 +111,22 @@ r = run("today", "--sources", SOURCES, "--last", "2w", "--model", "haiku")
 check("today: --last and --model", "Old news" in r.calls[0]["given"] and r.calls[0]["args"][-2:] == ["--model", "haiku"], r.calls)
 out = os.path.join(TMP, "news.md"); r = run("today", "--sources", SOURCES, "--out", out)
 check("today: --out", r.returncode == 0 and r.stdout == "" and open(out, encoding="utf-8").read().startswith("# News"), r)
+MANY = os.path.join(TMP, "many.toml")
+with open(MANY, "w") as f: f.write(f'[Many]\nM = "http://127.0.0.1:{PORT}/many.xml"\n')
+many = lambda mode: run("today", "--sources", MANY, "--limit", "20", TEST_MODE=mode)
+places = lambda t, *what: [t.find(w) for w in what]
+r = many("number"); found = places(r.stdout, "All of the day.", *(f"### Written {n}\n\nSum of {n}.\n\n- [Story number {n - 1} of the day]" for n in range(1, 11)))
+check("today: many stories are summed up in several requests, and stay in their order", r.returncode == 0 and found == sorted(found) and found[0] > 0, r.stdout + r.stderr)
+given = [c for c in r.calls[1:] if c["wants"] == ["stories"]]
+check("today: each story is summed up once, and the overview knows all", len(given) == 3 and sorted(sum((c["given"].count(f"BODY-OF-s{i} ") for c in given), 0) for i in range(10)) == [1] * 10 and [all(f"BODY-OF-s{i} " in c["given"] for i in range(10)) for c in r.calls if c["wants"] == ["overview"]] == [True], [(c["wants"], len(c["given"])) for c in r.calls])
+r = many("number no-second")
+check("today: summaries that fail are named, and the others stand", r.returncode == 0 and "Some summaries could not be written" in r.stdout and "### Written 1\n" in r.stdout and "### Written 10\n" in r.stdout and "### Chosen 5\n\nA teaser." in r.stdout and "Overloaded" in r.stderr, r.stdout + r.stderr)
+r = many("number no-overview")
+check("today: a report without its overview", r.returncode == 0 and "Some summaries could not be written" in r.stdout and "### Written 10\n" in r.stdout, r.stdout + r.stderr)
+r = many("number none")
+check("today: no report when no summary can be written", r.returncode == 1 and r.stdout == "" and "Overloaded" in r.stderr, r)
+Site.silent = (2, 7); t = time.time(); r = many("number"); t = time.time() - t; Site.silent = ()
+check("today: sites that never answer hold nobody up", r.returncode == 0 and t < 8 and r.stdout.count("(headline only)") == 2 and "2 of 10 articles did not come in time" in r.stderr and "### Written 8\n" in r.stdout, (t, r.stderr, r.stdout))
 r = run("today", "--sources", SOURCES, private=False)
 check("today: private addresses are closed without --allow-private", r.returncode == 1 and not Site.seen and "Not one of the news feeds" in r.stderr, (Site.seen, r.stderr))
 
@@ -118,6 +142,8 @@ asked = [c["given"] for c in r.calls if c["wants"] == ["articles"]]
 check("topic: a long time frame is searched in parts", len(asked) == 3 and "1 January 2026 to 31 March 2026" in asked[0] and len(set(asked)) == 3 and "/a/chip" not in r.stdout, (asked, r.stdout))
 Site.archive = 429; r = run("topic", "chip", "--sources", SOURCES); Site.archive = 200
 check("topic: without the archive there is a report, which says so", r.returncode == 0 and "The news archive gave no full answer" in r.stdout and "/a/web)" in r.stdout and sum(p.startswith("/archive") for p in Site.seen) == 2, r.stdout + r.stderr)
+Site.archive = None; t = time.time(); r = run("topic", "chip", "--sources", SOURCES); t = time.time() - t; Site.archive = 200
+check("topic: a silent archive is not waited for once the web has something", r.returncode == 0 and t < 8 and "The news archive gave no full answer" in r.stdout and "/a/web)" in r.stdout, (t, r.stdout + r.stderr))
 r = run("topic", "chip", "--sources", SOURCES, TEST_MODE="nothing")
 check("topic: nothing about it", r.returncode == 1 and r.stdout == "" and "Found no news about 'chip'" in r.stderr, r)
 
