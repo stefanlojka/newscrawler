@@ -117,17 +117,33 @@ fn find_byte3(h: &[u8], i: usize, e: usize, a: u8, b: u8, c: u8) -> usize {
     memchr::memchr3(a, b, c, &h[i..e]).map_or(e, |x| i + x)
 }
 
-/// Case-insensitive ASCII substring search for a lowercase `needle` inside `h`.
+/// How many bytes are looked at together where the compiler can do that at once.
+const LANES: usize = 16;
+
+/// Whether `f` holds for any byte of `h`. It looks at all of a stretch before it decides, which is what
+/// lets the compiler do so for many bytes at once: `f` must not branch.
+#[inline]
+fn any_byte(h: &[u8], f: impl Fn(u8) -> bool) -> bool {
+    let (parts, rest) = h.as_chunks::<LANES>();
+    parts.iter().any(|p| p.iter().fold(false, |any, &b| any | f(b))) || rest.iter().any(|&b| f(b))
+}
+
+/// Case-insensitive ASCII substring search for a `needle` of lowercase letters inside `h`. A place is
+/// only looked at when its first and last letters fit.
 fn has_ci(h: &[u8], needle: &[u8]) -> bool {
     let n = needle.len();
     if n == 0 || h.len() < n {
         return n == 0;
     }
-    let first = needle[0];
-    for i in 0..=h.len() - n {
-        if (h[i] | 32) == first && h[i..i + n].eq_ignore_ascii_case(needle) {
+    let (first, last) = (needle[0], needle[n - 1]);
+    let fits = |a: u8, b: u8| ((a | 32) == (first | 32)) & ((b | 32) == (last | 32));
+    let (starts, ends) = (&h[..=h.len() - n], &h[n - 1..]);
+    let mut at = 0;
+    for (a, b) in starts.chunks(LANES).zip(ends.chunks(LANES)) {
+        if a.iter().zip(b).fold(false, |any, (&a, &b)| any | fits(a, b)) && (at..at + a.len()).any(|i| h[i..i + n].eq_ignore_ascii_case(needle)) {
             return true;
         }
+        at += a.len();
     }
     false
 }
@@ -165,8 +181,73 @@ const fn word_at(h: &[u8], s: usize, n: usize) -> u64 {
     w
 }
 
-/// A name as one integer: up to 8 bytes packed lowercase, longer ones hashed with the top bit set.
-const fn key(h: &[u8], s: usize, e: usize) -> u64 {
+/// [`lower_word`] for all eight bytes at once: 32 is added to those from A to Z.
+#[inline]
+fn lower_eight(w: u64) -> u64 {
+    w + (between(w, b'A', b'Z') >> 2)
+}
+
+/// 1 in every byte.
+const EACH: u64 = 0x0101_0101_0101_0101;
+
+/// The top bit of each byte of `w` that is from `lo` to `hi`, which are ASCII.
+#[inline]
+fn between(w: u64, lo: u8, hi: u8) -> u64 {
+    let low = w & (0x7f * EACH);
+    let from_lo = low + u64::from(0x80 - lo) * EACH;
+    let past_hi = low + u64::from(0x7f - hi) * EACH;
+    from_lo & !past_hi & !w & (0x80 * EACH)
+}
+
+/// The eight bytes from `i`, if there are so many.
+#[inline]
+fn eight_at(h: &[u8], i: usize) -> Option<u64> {
+    h.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+}
+
+/// The end of the tag name that starts at `s`, and its key.
+#[inline]
+fn tag_name(h: &[u8], s: usize) -> (usize, u64) {
+    if let Some(w) = eight_at(h, s) {
+        // What `is_name_byte` says, for all eight: letters, digits and the colon behind them, - and _.
+        let fits = between(w | (32 * EACH), b'a', b'z') | between(w, b'0', b':') | between(w, b'-', b'-') | between(w, b'_', b'_');
+        let n = (!fits & (0x80 * EACH)).trailing_zeros() as usize / 8;
+        if n < 8 {
+            return (s + n, lower_eight(w & ((1 << (8 * n)) - 1)));
+        }
+    }
+    let mut i = s;
+    while i < h.len() && is_name_byte(h[i]) {
+        i += 1;
+    }
+    (i, key(h, s, i))
+}
+
+/// What [`key_slowly`] gives, for the names on a page.
+#[inline]
+fn key(h: &[u8], s: usize, e: usize) -> u64 {
+    let part = |i: usize, n: usize| match eight_at(h, i) {
+        Some(w) if n > 0 => w & (u64::MAX >> (64 - 8 * n)),
+        _ => word_at(h, i, n),
+    };
+    let len = e - s;
+    if len <= 8 {
+        return lower_eight(part(s, len));
+    }
+    let mut hash = len as u64;
+    let mut i = s;
+    while i < e {
+        let n = (e - i).min(8);
+        hash = (hash ^ lower_eight(part(i, n))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 29;
+        i += n;
+    }
+    hash | 0x8000_0000_0000_0000
+}
+
+/// A name as one integer: up to 8 bytes packed lowercase, longer ones hashed with the top bit set. This
+/// one is for the names that are known when the program is compiled.
+const fn key_slowly(h: &[u8], s: usize, e: usize) -> u64 {
     if e - s <= 8 {
         return lower_word(word_at(h, s, e - s));
     }
@@ -182,7 +263,7 @@ const fn key(h: &[u8], s: usize, e: usize) -> u64 {
 }
 
 const fn k(name: &str) -> u64 {
-    key(name.as_bytes(), 0, name.len())
+    key_slowly(name.as_bytes(), 0, name.len())
 }
 
 fn key_of(h: &[u8]) -> u64 {
@@ -218,6 +299,19 @@ fn named_entity(name: &[u8]) -> Option<&'static str> {
 /// Appends what the named reference `&name;` stands for; false when there is no such name. Spaces
 /// come out plain, as in Local, and invisible joiners and soft hyphens not at all.
 fn push_named(out: &mut Vec<u8>, name: &[u8]) -> bool {
+    // Nearly all that a page has are these.
+    match name {
+        b"amp" => out.push(b'&'),
+        b"lt" => out.push(b'<'),
+        b"gt" => out.push(b'>'),
+        b"quot" => out.push(b'"'),
+        b"nbsp" => out.push(b' '),
+        _ => return push_rare(out, name),
+    }
+    true
+}
+
+fn push_rare(out: &mut Vec<u8>, name: &[u8]) -> bool {
     let Some(text) = named_entity(name) else { return false };
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
@@ -410,10 +504,17 @@ pub fn convert(html: &str, base: &str, how: &Conversion) -> Page {
     let mut site = page_site(h, &t, base);
     site.same_page = how.same_page_links;
     let mut picks = picks_of(h, &t, how);
-    let mut w = write_main(h, &t, &site, how.main_only, &picks);
     let title = title_of(h, &t);
     let own = site_of(base);
-    let (metadata, description) = head::read_head(h, &t, &title, if t.base == 0 { &site } else { &own });
+    // Neither needs the other, only the tree.
+    let ((metadata, description, mut links), mut w) = side_by_side(
+        h.len() >= WORTH_A_THREAD,
+        || {
+            let (metadata, description) = head::read_head(h, &t, &title, if t.base == 0 { &site } else { &own });
+            (metadata, description, links_of(h, &t, &site, how.links))
+        },
+        || write_main(h, &t, &site, how.main_only, &picks),
+    );
     let mut from_noscript = false;
     // Forums and the like put the whole page there for visitors without JavaScript.
     if w.out.len() < THIN && t.noscript > CONTENT {
@@ -423,6 +524,7 @@ pub fn convert(html: &str, base: &str, how: &Conversion) -> Page {
         if again.out.len() > w.out.len() * 2 + CONTENT && !asks_for_scripts(&again.out) {
             from_noscript = again.out.len() >= THIN;
             w = again;
+            links = links_of(h, &plain, &site, how.links);
             t = plain;
             picks = from_plain;
         }
@@ -432,16 +534,8 @@ pub fn convert(html: &str, base: &str, how: &Conversion) -> Page {
         w = write_main(h, &t, &site, false, &picks);
         main_only = false;
     }
-    let mut page = Page {
-        title,
-        description,
-        metadata,
-        links: links_of(h, &t, &site, how.links),
-        cut: t.cut || w.cut,
-        plain: from_noscript,
-        whole: how.main_only && !main_only,
-        ..Page::default()
-    };
+    let mut page =
+        Page { title, description, metadata, links, cut: t.cut || w.cut, plain: from_noscript, whole: how.main_only && !main_only, ..Page::default() };
     if how.html {
         let place = Place { main_only, class_rules: w.place.class_rules, in_main: 0, peek: h.len() + 100_000 };
         let (clean, cut) = clean::write_html(h, &t, &site, place, &picks);
@@ -457,6 +551,25 @@ pub fn convert(html: &str, base: &str, how: &Conversion) -> Page {
     }
     page.markdown = text_of(md);
     page
+}
+
+/// How long a page is whose metadata and links take much longer to read than a thread to start.
+const WORTH_A_THREAD: usize = 100_000;
+
+/// What `a` and `b` give, at the same time when it is `worth` a thread and there is one to have.
+fn side_by_side<A: Send, B>(worth: bool, a: impl Fn() -> A + Sync, b: impl FnOnce() -> B) -> (A, B) {
+    if !worth {
+        return (a(), b());
+    }
+    std::thread::scope(|s| {
+        let other = std::thread::Builder::new().spawn_scoped(s, &a);
+        let b = b();
+        let a = match other {
+            Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => a(),
+        };
+        (a, b)
+    })
 }
 
 /// Writes a page. Local's rule for one whose class names mislead: when the class and id rules

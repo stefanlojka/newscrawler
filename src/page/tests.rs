@@ -1236,3 +1236,117 @@ fn page_engine_edge_cases_emphasis_code_math_clean_jsonld_comments_and_selectors
     assert!(listed("<a href=' #top'>top</a>").is_empty());
     assert_eq!(main_md("<div class='COOKIE-BANNER'>Accept</div><p>Article</p>"), "Article");
 }
+
+/// Numbers that look random and are the same each time.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    /// Up to `max` of `parts`, one after another.
+    fn some(&mut self, parts: &[&[u8]], max: usize) -> Vec<u8> {
+        (0..self.below(max + 1)).flat_map(|_| parts[self.below(parts.len())].to_vec()).collect()
+    }
+}
+
+#[test]
+fn names_read_eight_bytes_at_once_are_those_read_one_by_one() {
+    let mut dice = Dice(1);
+    for _ in 0..200_000 {
+        let h: Vec<u8> = (0..dice.below(24)).map(|_| if dice.below(4) == 0 { dice.below(256) as u8 } else { b"aZz-A_:9@[`{/ >"[dice.below(15)] }).collect();
+        let s = dice.below(h.len() + 1);
+        let e = s + h[s..].iter().take_while(|&&b| is_name_byte(b)).count();
+        assert_eq!(tag_name(&h, s), (e, key_slowly(&h, s, e)), "{h:?} from {s}");
+        let e = s + dice.below(h.len() - s + 1);
+        assert_eq!(key(&h, s, e), key_slowly(&h, s, e), "{h:?} {s}..{e}");
+    }
+}
+
+#[test]
+fn a_word_is_found_in_any_case_and_at_any_place() {
+    let mut dice = Dice(2);
+    for _ in 0..50_000 {
+        let h = dice.some(&[b"ookie", b"OokiE", b"onsent", b"none", b"NONE", b"o", b"n", b"N", b"e", b"ld+json", b"-", b"\x4f\xcf", b"O"], 12);
+        for word in ["ookie", "onsent", "none", "hidden", "ld+json", "e"] {
+            let there = h.to_ascii_lowercase().windows(word.len()).any(|w| w == word.as_bytes());
+            assert_eq!(has_ci(&h, word.as_bytes()), there, "{word} in {:?}", String::from_utf8_lossy(&h));
+        }
+    }
+}
+
+#[test]
+fn addresses_joined_by_copying_are_those_that_the_url_parser_gives() {
+    let parts: [&[u8]; 30] = [
+        b"../",
+        b"../",
+        b"../",
+        b"..",
+        b"./",
+        b".",
+        b"/",
+        b"//",
+        b"a",
+        b"b-c",
+        b"D",
+        b"1",
+        b"?q=1",
+        b"#x",
+        b"&",
+        b"%2e",
+        b"%2E",
+        b"%20",
+        b"%zz",
+        b":",
+        b"@",
+        b"'",
+        b"(",
+        b"~",
+        b"_",
+        b"!",
+        b"=",
+        b"+",
+        b"https://e.com",
+        b"http://x.org/",
+    ];
+    let mut dice = Dice(3);
+    for base in ["https://e.com/", "https://e.com/a/b/c", "https://e.com/a//b/", "https://e.com//", "http://e.com:81/a/b/?x=/y/#/z/", "https://u:p@e.com/a/b"] {
+        let site = links::site_of(base);
+        let at = url::Url::parse(base).unwrap();
+        for _ in 0..30_000 {
+            let raw = dice.some(&parts, 7);
+            // Links to the root leave a login in the address behind.
+            if raw.is_empty() || (base.contains('@') && !raw.starts_with(b"../")) {
+                continue;
+            }
+            let mut out = vec![];
+            let ok = links::push_abs(&mut out, &site, &raw, false);
+            let raw = String::from_utf8(raw).unwrap();
+            let want = at.join(&raw).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(String::from);
+            assert_eq!(ok.then(|| String::from_utf8(out).unwrap()), want, "{raw} on {base}");
+        }
+    }
+}
+
+#[test]
+fn a_large_page_is_read_like_a_small_one() {
+    let page = |filler: usize| {
+        let links: String = (0..50).map(|i| format!("<p>Text number {i} with a <a href='../p{i}?a=1&amp;b=2'>link to {i}</a>.</p>")).collect();
+        format!(
+            "<html lang=en><head><title>T</title><meta name=description content=D></head><body><main><h1>H</h1>{links}</main><!--{}--></body>",
+            "x".repeat(filler)
+        )
+    };
+    let (small, large) = (page(0), page(WORTH_A_THREAD));
+    assert!(small.len() < WORTH_A_THREAD);
+    let of = |html: &str| {
+        let p = to_markdown(html, "https://e.com/a/b/c", true);
+        (p.title, p.description, p.markdown, p.links, p.metadata.object())
+    };
+    assert_eq!(of(&small), of(&large));
+    assert!(of(&large).3.len() == 50 && of(&large).3[7] == "https://e.com/a/p7?a=1&b=2");
+}

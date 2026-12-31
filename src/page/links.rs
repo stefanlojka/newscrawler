@@ -20,21 +20,53 @@ pub(super) struct Site {
     pub same_page: bool,
 }
 
+impl Site {
+    /// Whether the path starts right behind the origin. It does not when there is a login in the address.
+    fn has_root(&self) -> bool {
+        self.dir.strip_prefix(&self.origin).is_some_and(|path| path.starts_with('/'))
+    }
+}
+
 /// Whether every byte of `v[from..]` survives URL serialisation unchanged and no segment starts
 /// with a dot (or an escaped one), so the URL can be joined by copying.
 fn is_plain_url(v: &[u8], from: usize) -> bool {
-    let mut prev = 0;
-    for i in from..v.len() {
-        let b = v[i];
-        let ok = is_alpha(b)
-            || (b'/'..=b';').contains(&b)
-            || matches!(b, b'-' | b'.' | b'_' | b'=' | b'?' | b'&' | b'#' | b'%' | b'~' | b'+' | b',' | b'@' | b'!' | b'$' | b'(' | b')' | b'*');
-        if !ok || (prev == b'/' && (b == b'.' || (b == b'%' && v.get(i + 1) == Some(&b'2')))) {
+    let v = &v[from..];
+    // Letters, and what is from # to ; but for the apostrophe.
+    let odd = |b: u8| {
+        let fine = ((b | 32).wrapping_sub(b'a') < 26)
+            | ((b.wrapping_sub(b'#') < 25) & (b != b'\''))
+            | (b == b'!')
+            | (b == b'=')
+            | (b == b'?')
+            | (b == b'@')
+            | (b == b'_')
+            | (b == b'~');
+        !fine
+    };
+    if any_byte(v, odd) {
+        return false;
+    }
+    let mut i = 0;
+    while let Some(n) = memchr::memchr(b'/', &v[i..]) {
+        i += n + 1;
+        if matches!(v[i..], [b'.', ..] | [b'%', b'2', ..]) {
             return false;
         }
-        prev = b;
     }
     true
+}
+
+/// `dir` and what is left of `v` when the `../` at its start are followed, as `/a/` and `c` for
+/// `/a/b/` and `../c`. No way leads out of the root, which is at `root`.
+fn climb<'a, 'b>(mut dir: &'a [u8], root: usize, mut v: &'b [u8]) -> (&'a [u8], &'b [u8]) {
+    while let Some(rest) = v.strip_prefix(b"../") {
+        v = rest;
+        if dir.len() > root + 1 {
+            let to = memchr::memrchr(b'/', &dir[..dir.len() - 1]).map_or(root, |i| i);
+            dir = &dir[..=to];
+        }
+    }
+    (dir, v)
 }
 
 /// The end of a plain lowercase ASCII host starting at `from`, or 0 when it needs the URL parser.
@@ -53,6 +85,12 @@ fn plain_host_end(v: &[u8], from: usize) -> usize {
         i += 1;
     }
     if i == from || i == label || !v[label].is_ascii_lowercase() { 0 } else { i }
+}
+
+fn push_both(out: &mut Vec<u8>, a: &[u8], b: &[u8]) {
+    out.reserve(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
 }
 
 /// Resolves `raw` against `base` as browsers do.
@@ -77,14 +115,12 @@ pub(super) fn push_abs(out: &mut Vec<u8>, c: &Site, raw: &[u8], contact: bool) -
     if !c.origin.is_empty() {
         if v[0] == b'/' {
             if v.get(1) != Some(&b'/') && is_plain_url(v, 0) {
-                out.extend_from_slice(c.origin.as_bytes());
-                out.extend_from_slice(v);
+                push_both(out, c.origin.as_bytes(), v);
                 return true;
             }
         } else if v[0] == b'#' {
             if is_plain_url(v, 0) {
-                out.extend_from_slice(&c.base.as_bytes()[..c.page]);
-                out.extend_from_slice(v);
+                push_both(out, &c.base.as_bytes()[..c.page], v);
                 return true;
             }
         } else if v.starts_with(b"https://") || v.starts_with(b"http://") {
@@ -96,10 +132,12 @@ pub(super) fn push_abs(out: &mut Vec<u8>, c: &Site, raw: &[u8], contact: bool) -
                 }
                 return true;
             }
-        } else if is_alpha(v[0]) && !c.dir.is_empty() && is_plain_url(v, 0) && !v.contains(&b':') {
-            out.extend_from_slice(c.dir.as_bytes());
-            out.extend_from_slice(v);
-            return true;
+        } else if (is_alpha(v[0]) || (v.starts_with(b"../") && c.has_root())) && !c.dir.is_empty() {
+            let (dir, v) = climb(c.dir.as_bytes(), c.origin.len(), v);
+            if v.first().is_some_and(|&b| is_alpha(b)) && is_plain_url(v, 0) && !v.contains(&b':') {
+                push_both(out, dir, v);
+                return true;
+            }
         }
     }
     let Some(u) = resolve(c, v) else { return false };
@@ -138,6 +176,10 @@ pub(super) fn whole(page: &Site, href: &str) -> String {
 /// parentheses, as in Local, and the backslashes, backticks, pipes, spaces and angle brackets that
 /// the URL parser leaves in some part of some URL.
 pub(super) fn push_dest(out: &mut Vec<u8>, u: &[u8]) {
+    let ends = |b: u8| (b == b'(') | (b == b')') | (b == b'\\') | (b == b'`') | (b == b'|') | (b == b' ') | (b == b'<') | (b == b'>');
+    if !any_byte(u, ends) {
+        return out.extend_from_slice(u);
+    }
     for &b in u {
         if matches!(b, b'(' | b')' | b'\\' | b'`' | b'|' | b' ' | b'<' | b'>') {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";

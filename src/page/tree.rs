@@ -127,7 +127,7 @@ impl Tags {
         let mut at = 0;
         while at <= b.len() {
             if at == b.len() || b[at] == b' ' {
-                let x = key(b, from, at);
+                let x = key_slowly(b, from, at);
                 let mut i = tag_slot(x);
                 while self.keys[i] != 0 && self.keys[i] != x {
                     i = (i + 1) & 511;
@@ -580,11 +580,7 @@ impl Builder {
         }
         let closing = b1 == b'/';
         let s = if closing { at + 2 } else { at + 1 };
-        let mut i = s;
-        while i < n && is_name_byte(h[i]) {
-            i += 1;
-        }
-        let tag = key(h, s, i);
+        let (i, tag) = tag_name(h, s);
         let what = what_is(tag);
         if closing {
             if i > s {
@@ -716,7 +712,7 @@ fn raw_end(h: &[u8], t: u64, len: usize, from: usize) -> usize {
 /// Reads a page. With `unscripted`, noscript elements are read as part of it.
 pub(super) fn read_page(h: &[u8], unscripted: bool) -> Tree {
     let n = h.len();
-    let mut nodes = Vec::with_capacity(n / 128 + 64);
+    let mut nodes = Vec::with_capacity(n / 32 + 64);
     nodes.push(Node { end: 1, ..Node::default() });
     let mut b = Builder {
         t: Tree { nodes, ..Tree::default() },

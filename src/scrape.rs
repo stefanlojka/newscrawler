@@ -232,10 +232,9 @@ pub fn refresh_target(page: &str, base: &str) -> Option<String> {
         for raw in ["script", "style", "noscript", "textarea"] {
             let end_name = 1 + raw.len();
             if b.get(1..end_name).is_some_and(|n| n.eq_ignore_ascii_case(raw.as_bytes())) && b.get(end_name).is_none_or(|c| !c.is_ascii_alphanumeric()) {
-                let close = format!("</{raw}");
-                let low = rest.to_ascii_lowercase();
-                let pos = low.find(&close)?;
-                rest = &rest[pos + close.len()..];
+                let ends = |i: &usize| b[i + 2..].get(..raw.len()).is_some_and(|n| n.eq_ignore_ascii_case(raw.as_bytes()));
+                let pos = memchr::memmem::find_iter(b, "</").find(ends)?;
+                rest = &rest[pos + 2 + raw.len()..];
                 skipped = true;
                 break;
             }

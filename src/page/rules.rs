@@ -77,10 +77,18 @@ static IDS: Tags = Tags::new()
 /// The longest name on either list.
 const NAME_MAX: usize = 37;
 
+/// Whether "ookie" or "onsent" may be in `names`: not when no "oo" and no "ons" is.
+fn may_ask_consent(names: &[u8]) -> bool {
+    let (starts, seconds) = (&names[..names.len() - 1], &names[1..]);
+    let near = |a: u8, b: u8| ((a | 32) == b'o') & (((b | 32) == b'o') | ((b | 32) == b'n'));
+    let any = starts.chunks(LANES).zip(seconds.chunks(LANES)).any(|(a, b)| a.iter().zip(b).fold(false, |any, (&a, &b)| any | near(a, b)));
+    any && (has_ci(names, b"ookie") || has_ci(names, b"onsent"))
+}
+
 /// The marks of all names in `v`, which has blanks between them.
 pub(super) fn name_marks(names: &Tags, h: &[u8], v: Span) -> u32 {
     let mut all = 0;
-    let consent = v.e - v.s >= 12 && (has_ci(v.of(h), b"ookie") || has_ci(v.of(h), b"onsent"));
+    let consent = v.e - v.s >= 12 && may_ask_consent(v.of(h));
     for name in v.of(h).split(|&b| is_ws(b)) {
         if name.len() > 1 && name.len() <= NAME_MAX {
             all |= names.of(key_of(name));

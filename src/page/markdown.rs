@@ -130,6 +130,8 @@ pub(super) struct Writer {
     pub marks: Vec<InlineMark>,
     /// The address of the open link.
     href: Vec<u8>,
+    /// Room for the next one.
+    spare: Vec<u8>,
     /// Bold and italics that closed one right behind the other, innermost first, and where that was.
     pub closed: Vec<ClosedMark>,
     pub closed_at: usize,
@@ -223,6 +225,22 @@ pub(super) fn push_text(out: &mut Vec<u8>, h: &[u8], s: usize, e: usize) {
         i = find_byte(h, i + 2, e, 0xc2);
     }
     push_decoded(out, h, run, e);
+}
+
+/// A place in the run of words from `i` up to which they are a single space apart, and no space stands
+/// behind a bracket. It may stop short of the end of the run.
+#[inline]
+fn plain_run(h: &[u8], mut i: usize) -> usize {
+    // Of two bytes that follow each other: whether the run may end there.
+    let ends = |a: u8, b: u8| ((a <= b' ') & (a != b' ')) | ((a == b' ') & (b <= b' ')) | ((a == b'[') & (b == b' '));
+    while let (Some(a), Some(b)) = (h.get(i..i + LANES), h.get(i + 1..i + 1 + LANES)) {
+        if a.iter().zip(b).fold(false, |any, (&a, &b)| any | ends(a, b)) {
+            break;
+        }
+        i += LANES;
+    }
+    // Not at a space, which is for the caller to look at.
+    if i > 0 && h.get(i) == Some(&b' ') { i - 1 } else { i }
 }
 
 /// How much of a text counts as prose: all of it when it is longer than a menu entry would be.
@@ -753,6 +771,7 @@ impl Writer {
                 continue;
             }
             let mut w = i;
+            i = plain_run(h, i);
             loop {
                 while i < e && !is_ws(h[i]) {
                     i += 1;
@@ -1198,7 +1217,8 @@ impl Writer {
         if self.in_code {
             return i + 1;
         }
-        let mut href = Vec::new();
+        let mut href = std::mem::take(&mut self.spare);
+        href.clear();
         let mut leads = push_abs_attr(&mut href, &self.site, h, at.href, true);
         let text = read_link_text(&mut self.place, h, t, i);
         // Of links to a place on the page, those that lead somewhere are kept. "#" and "#!" are for scripts.
@@ -1210,6 +1230,7 @@ impl Writer {
                 && !(self.heading > 0 && is_own_heading(&mut self.place, h, t, self.heading, name));
         }
         if !leads {
+            self.spare = href;
             return if text.noise && at.href.on { end } else { i + 1 };
         }
         // Only table cells can put one link inside another. The outer one is given up, unless it is
@@ -1220,7 +1241,7 @@ impl Writer {
             }
             self.marks.remove(j);
         }
-        self.href = href;
+        self.spare = std::mem::replace(&mut self.href, href);
         self.open_mark(MarkKind::Link, i, end, text.title);
         // Bold around nothing but the link goes inside it: "[**text**](url)" also counts when letters
         // stand right before and behind it.
@@ -1363,6 +1384,7 @@ pub(super) fn write_page(h: &[u8], t: &Tree, site: &Site, place: Place, picks: &
         pre_cell: false,
         marks: vec![],
         href: vec![],
+        spare: vec![],
         closed: vec![],
         closed_at: 0,
         span_from: 0,
