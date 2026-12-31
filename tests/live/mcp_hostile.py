@@ -6,7 +6,7 @@ Loopback only. Settings files are made in a temporary folder that stands in for 
 import json, os, random, shutil, socket, stat, subprocess, sys, tempfile, threading, time
 NEWSCRAWLER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("NEWSCRAWLER_", "FIRECRAWL", "CLAUDE_", "CODEX_", "GEMINI_", "XDG_"))} | {"FIRECRAWL_CLOUD": "off"}
-results = []
+results = []; WINDOWS = os.name == "nt"
 def check(name, ok, got=""): results.append(bool(ok)); print(("ok   " if ok else "FAIL ") + name + ("" if ok else f"\n     got: {str(got)[:600]}"), flush=True)
 
 def site():
@@ -91,11 +91,11 @@ m = Mcp("--public-only"); m.tool(1, "firecrawl_scrape", url=f"{S}/secret"); x = 
 
 home = tempfile.mkdtemp(); at = lambda *p: os.path.join(home, *p)
 def put(p, s, mode=0o644): os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "wb").write(s); os.chmod(p, mode)
-def init(*a, **e): return subprocess.run([NEWSCRAWLER, "init", *a], env=ENV | {"HOME": home} | e, capture_output=True, text=True, timeout=30)
+def init(*a, **e): return subprocess.run([NEWSCRAWLER, "init", *a], env=ENV | {"HOME": home, "USERPROFILE": home, "APPDATA": at("AppData", "Roaming")} | e, capture_output=True, text=True, timeout=30)
 try:
     x = init(); check("init: no tools is said, with the entry", x.returncode == 0 and '"command"' in x.stdout and os.listdir(home) == [], x)
     put(at(".claude.json"), b'{\n  "numStartups": 1e2,\n  "projects": {"/x": {"mcpServers": {}}}\n}\n', 0o600)
-    put(at("dotfiles", "mcp.json"), b'{\n    // my servers\n    "mcpServers": {\n        "x": {"command": "y"}, // one\n    },\n}\n', 0o640); os.makedirs(at(".cursor")); os.symlink("../dotfiles/mcp.json", at(".cursor", "mcp.json"))
+    put(at("dotfiles", "mcp.json"), b'{\n    // my servers\n    "mcpServers": {\n        "x": {"command": "y"}, // one\n    },\n}\n', 0o640); os.makedirs(at(".cursor")); os.symlink(os.path.join("..", "dotfiles", "mcp.json"), at(".cursor", "mcp.json"))
     put(at(".codex", "config.toml"), b'model = "m" # keep\r\n[mcp_servers.a]\r\ncommand = "b"\r\n'); put(at(".gemini", "settings.json"), b'{"broken": ')
     old = {p: open(at(p), "rb").read() for p in (".claude.json", "dotfiles/mcp.json", ".codex/config.toml", ".gemini/settings.json")}
     x = init("--dry-run"); check("init: --dry-run writes nothing", x.returncode == 0 and all(open(at(p), "rb").read() == b for p, b in old.items()) and not os.path.exists(at(".claude.json.firecrawl-bak")), x)
@@ -103,12 +103,12 @@ try:
     check("init: a damaged file is left alone, the others are done", x.returncode == 0 and "Gemini CLI: skipped" in x.stdout and new[".gemini/settings.json"] == old[".gemini/settings.json"] and all(b"firecrawl" in new[p] for p in list(old)[:3]), x)
     c = json.loads(new[".claude.json"]); check("init: numbers and projects stay as they were", b'"numStartups": 1e2,\n  "projects": {"/x": {"mcpServers": {}}}' in new[".claude.json"] and c["mcpServers"]["firecrawl"]["args"] == ["mcp"], new[".claude.json"])
     mode = lambda p: stat.S_IMODE(os.stat(at(p)).st_mode)
-    check("init: a link stays a link, and modes stay", os.path.islink(at(".cursor", "mcp.json")) and [mode(p) for p in (".claude.json", ".claude.json.firecrawl-bak", "dotfiles/mcp.json", "dotfiles/mcp.json.firecrawl-bak")] == [0o600, 0o600, 0o640, 0o640], [oct(mode(p)) for p in (".claude.json", "dotfiles/mcp.json")])
+    check("init: a link stays a link, and modes stay", os.path.islink(at(".cursor", "mcp.json")) and (WINDOWS or [mode(p) for p in (".claude.json", ".claude.json.firecrawl-bak", "dotfiles/mcp.json", "dotfiles/mcp.json.firecrawl-bak")] == [0o600, 0o600, 0o640, 0o640]), [oct(mode(p)) for p in (".claude.json", "dotfiles/mcp.json")])
     check("init: comments and line ends stay", b"// my servers" in new["dotfiles/mcp.json"] and b"// one\n" in new["dotfiles/mcp.json"] and new[".codex/config.toml"].startswith(old[".codex/config.toml"]) and new[".codex/config.toml"].count(b"\n") == new[".codex/config.toml"].count(b"\r\n"), new)
     init(); check("init: a second run changes nothing", all(open(at(p), "rb").read() == b for p, b in new.items()))
     check("init: the copies are the files as they were", all(open(at(p + ".firecrawl-bak"), "rb").read() == old[p] for p in list(old)[:3]))
-    link = at("bin", "newscrawler"); os.makedirs(at("bin")); os.symlink(NEWSCRAWLER, link); x = init("--agent", "windsurf", PATH=at("bin") + ":/usr/bin"); check("init: it is started by its name on the PATH", json.load(open(at(".codeium", "windsurf", "mcp_config.json")))["mcpServers"]["firecrawl"]["command"] == link, x)
-    if os.getuid() != 0:
+    link = at("bin", "newscrawler" + ".exe" * WINDOWS); os.makedirs(at("bin")); os.symlink(NEWSCRAWLER, link); x = init("--agent", "windsurf", PATH=os.pathsep.join([at("bin"), ENV["PATH"]])); check("init: it is started by its name on the PATH", json.load(open(at(".codeium", "windsurf", "mcp_config.json")))["mcpServers"]["firecrawl"]["command"] == link, x)
+    if not WINDOWS and os.getuid() != 0:
         os.chmod(at(".codex"), 0o500); x = init("--agent", "codex", "--public-only"); os.chmod(at(".codex"), 0o700)
         check("init: a folder that cannot be written is an error", x.returncode == 1 and "cannot write" in x.stderr and open(at(".codex/config.toml"), "rb").read() == new[".codex/config.toml"], x)
     r = random.Random(5); lost = []; bits = [b"", b'"', b"{", b"}", b"[", b"]", b",", b":", b"//", b"/*", b"*/", b"\\", b"\xff", b"\n", b'"mcpServers":{}', b'"firecrawl":1,', b"= ", b"#", b"'''", b"[mcp_servers]\n"]

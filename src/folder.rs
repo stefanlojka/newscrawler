@@ -78,11 +78,20 @@ pub(crate) fn no_links(how: &mut OpenOptions) -> &mut OpenOptions {
     how
 }
 
-fn links_to(f: &File) -> u64 {
+/// How many names a file has.
+pub(crate) fn links_to(f: &File) -> u64 {
     #[cfg(unix)]
     return f.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::nlink(&m));
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return winapi_util::file::information(f).map_or(0, |i| i.number_of_links());
+    #[cfg(not(any(unix, windows)))]
     return u64::from(f.metadata().is_ok());
+}
+
+/// Whether the system denies something that it may allow in a moment. Windows has codes of its own for a
+/// file that another program holds open: ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+fn is_denied(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
 }
 
 /// Every change to a file goes through here, where the tests can stop it halfway.
@@ -153,7 +162,7 @@ impl Folder {
     fn insist(&self, act: impl Fn() -> io::Result<()>) -> io::Result<()> {
         for _ in 0..self.tries {
             match act() {
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => std::thread::sleep(PATIENCE),
+                Err(e) if is_denied(&e) => std::thread::sleep(PATIENCE),
                 done => return done,
             }
         }

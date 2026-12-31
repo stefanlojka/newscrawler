@@ -156,3 +156,15 @@ fn a_link_is_replaced_and_not_followed() {
     assert!(dir.open().page(A, true).is_some());
     assert_eq!(fs::read_to_string(&other).unwrap(), "precious");
 }
+
+#[test]
+fn a_file_with_another_name_is_replaced_and_not_written_to() {
+    let dir = Dir::new();
+    let other = dir.0.join("other");
+    fs::write(&other, "precious").unwrap();
+    fs::hard_link(&other, dir.at()).unwrap();
+    let k = dir.open();
+    k.keep(A, stamp("1"), true, &landing(A, 200, "one"));
+    assert!(dir.open().page(A, true).is_some());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "precious");
+}

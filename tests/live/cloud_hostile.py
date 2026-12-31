@@ -4,6 +4,8 @@
 Loopback only. Nothing here talks to Firecrawl, and the login goes to a temporary folder.
 """
 import base64, hashlib, http.client, http.server, json, os, re, shutil, socket, stat, subprocess, sys, tempfile, threading, time, urllib.parse
+# A client that goes away is no news.
+http.server.ThreadingHTTPServer.handle_error = lambda *a: None
 NEWSCRAWLER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 HOME = tempfile.mkdtemp(prefix="newscrawler-cloud-"); LOGIN = os.path.join(HOME, "deep", "credentials.json")
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("NEWSCRAWLER_", "FIRECRAWL"))} | {"HOME": HOME, "USERPROFILE": HOME, "FIRECRAWL_CLI_CREDENTIALS": LOGIN}

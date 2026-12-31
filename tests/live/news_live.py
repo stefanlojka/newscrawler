@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """today and topic against feeds, an archive, sites and a Claude Code made for it: python3 tests/live/news_live.py target/release/newscrawler
 Loopback only. No news site, no archive and no Claude is asked."""
-import datetime, http.server, json, os, stat, subprocess, sys, tempfile, threading, time, urllib.parse
+import datetime, http.server, json, os, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.parse
 
 PROGRAM = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 TMP = tempfile.mkdtemp(prefix="newscrawler-news-")
+WINDOWS = os.name == "nt"
 NOW = datetime.datetime.now(datetime.timezone.utc)
 results = []
 
@@ -56,11 +57,11 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 CLAUDE = os.path.join(TMP, "claude")
 with open(CLAUDE, "w") as f:
     f.write(f"#!{sys.executable} -I\n" + r'''
-import json, os, re, sys
+import json, os, re, sys, time
 args, given = sys.argv[1:], sys.stdin.read()
 of = lambda name: args[args.index(name) + 1]
 wants = set(json.loads(of("--json-schema"))["properties"]); base = os.environ["TEST_BASE"]; mode = os.environ.get("TEST_MODE", "")
-with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps({"wants": sorted(wants), "args": args, "given": given}) + "\n")
+with open(os.path.join(os.environ["TEST_LOG"], f"{time.time_ns()}-{os.getpid()}"), "w") as f: json.dump({"wants": sorted(wants), "args": args, "given": given}, f)
 def end(answer, **more): print(json.dumps({"type": "result", "is_error": False, "result": "", "structured_output": answer} | more)); sys.exit()
 if mode == "login": end(None, is_error=True, result="Not logged in. Please run /login")
 if mode == "crash": sys.stderr.write("it crashed"); sys.exit(3)
@@ -82,18 +83,24 @@ if wants == {"relevant", "read"}: end({"relevant": numbers, "read": numbers} if 
 if wants == {"summary", "developments", "gaps"}: end({"summary": "All of it.", "developments": [{"date": "2026-12-01", "headline": "Passed", "summary": "It passed.", "articles": [int(n) for n in re.findall(r"Article \[(\d+)\] Web", given)] + [500]}], "gaps": "Costs."})
 sys.exit(9)
 ''')
-os.chmod(CLAUDE, stat.S_IRWXU)
+def program(script):
+    """Makes a script a program. Windows starts none by its first line, so there it gets a batch file, as npm makes them."""
+    os.chmod(script, stat.S_IRWXU)
+    if not WINDOWS: return script
+    with open(script + ".cmd", "w") as f: f.write(f'@"{sys.executable}" -I -X utf8 "{script}" %*\n')
+    return script + ".cmd"
+CLAUDE = program(CLAUDE)
 SOURCES = os.path.join(TMP, "sources.toml")
 with open(SOURCES, "w") as f: f.write(f'[World]\nW = "http://127.0.0.1:{PORT}/world.xml"\n[Tech]\nT = "http://127.0.0.1:{PORT}/tech.xml"\nGone = "http://127.0.0.1:{PORT}/nothing.xml"\n')
 LOG = os.path.join(TMP, "calls")
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("NEWSCRAWLER_", "FIRECRAWL"))}
-ENV = CLEAN | {"NEWSCRAWLER_CLAUDE": CLAUDE, "NEWSCRAWLER_NEWS_API": f"http://127.0.0.1:{PORT}/archive", "TEST_LOG": LOG, "TEST_BASE": f"http://127.0.0.1:{PORT}", "HOME": TMP, "XDG_CONFIG_HOME": os.path.join(TMP, "config")}
+ENV = CLEAN | {"NEWSCRAWLER_CLAUDE": CLAUDE, "NEWSCRAWLER_NEWS_API": f"http://127.0.0.1:{PORT}/archive", "TEST_LOG": LOG, "TEST_BASE": f"http://127.0.0.1:{PORT}", "HOME": TMP, "USERPROFILE": TMP, **{k: os.path.join(TMP, "config") for k in ("XDG_CONFIG_HOME", "APPDATA")}}
 
 
 def run(*args, private=True, **env):
-    Site.seen.clear(); open(LOG, "w").close()
+    Site.seen.clear(); shutil.rmtree(LOG, ignore_errors=True); os.makedirs(LOG)
     r = subprocess.run([PROGRAM, *args, *(["--allow-private"] if private else [])], env=ENV | env, capture_output=True, text=True, encoding="utf-8", timeout=120)
-    r.calls = [json.loads(l) for l in open(LOG)]
+    r.calls = [json.load(open(os.path.join(LOG, n))) for n in sorted(os.listdir(LOG))]
     return r
 
 
@@ -103,7 +110,7 @@ check("today: sections in the order of the list", 0 < r.stdout.find("## World") 
 check("today: links to the articles, without what counts visitors", f"[Quake hits the coast](http://127.0.0.1:{PORT}/a/quake), W" in r.stdout and "utm_" not in r.stdout, r.stdout)
 check("today: Claude's own links are left out", "evil.example" not in r.stdout, r.stdout)
 check("today: what robots.txt forbids is not read, and the report says so", not [p for p in Site.seen if p.startswith("/secret")] and "/secret/quake), W" in r.stdout and "(headline only)" in r.stdout, (Site.seen, r.stdout))
-check("today: Claude gets the texts, and the teaser of what can't be read", "BODY-OF-quake" in r.calls[1]["given"] and "teaser of the secret" in r.calls[1]["given"], r.calls)
+check("today: Claude gets the texts, and the teaser of what can't be read", len(r.calls) == 2 and "BODY-OF-quake" in r.calls[1]["given"] and "teaser of the secret" in r.calls[1]["given"], r.calls)
 check("today: old news is left out", "Old news" not in r.calls[0]["given"], r.calls[0]["given"])
 check("today: a feed that is gone is named", "Gone could not be read" in r.stderr and "1 of 3 feeds could not be read" in r.stdout, r.stderr)
 check("today: Claude has no tools", all(c["args"][c["args"].index("--tools") + 1] == "" and "--allowedTools" not in c["args"] for c in r.calls), r.calls)
@@ -151,10 +158,10 @@ check("topic: nothing about it", r.returncode == 1 and r.stdout == "" and "Found
 OTHER = os.path.join(TMP, "my llm")
 with open(OTHER, "w") as f:
     f.write(f"#!{sys.executable} -I\n" + r'''
-import json, os, re, sys
-given = sys.stdin.read(); mode = os.environ.get("TEST_MODE", ""); n = sum(1 for _ in open(os.environ["TEST_LOG"]))
+import json, os, re, sys, time
+given = sys.stdin.read(); mode = os.environ.get("TEST_MODE", ""); n = len(os.listdir(os.environ["TEST_LOG"]))
 wants = set(json.loads(re.search(r"^\{.*\}$", given, re.M)[0])["properties"])
-with open(os.environ["TEST_LOG"], "a") as f: f.write(json.dumps({"wants": sorted(wants), "args": sys.argv[1:], "given": given, "path": os.environ["PATH"]}) + "\n")
+with open(os.path.join(os.environ["TEST_LOG"], f"{time.time_ns()}-{os.getpid()}"), "w") as f: json.dump({"wants": sorted(wants), "args": sys.argv[1:], "given": given, "path": os.environ["PATH"]}, f)
 if mode == "fails": print("{}"); sys.stderr.write("no such model"); sys.exit(4)
 if mode == "babbles" or (mode == "slips" and n == 0): print("Here is the news!"); sys.exit()
 numbers = [int(x) for x in re.findall(r"^\[(\d+)\]", given, re.M)]
@@ -162,16 +169,17 @@ answer = {"stories": [{"section": "World", "headline": "Quake", "articles": numb
     {"searches": [{"groups": [["chip law"]], "languages": ["english"]}]} if "searches" in wants else {"relevant": numbers, "read": numbers} if "read" in wants else {"summary": "By my LLM.", "developments": [], "gaps": ""}
 print(given, "\nSure, here it is:\n```json\n" + json.dumps(answer, indent=1) + "\n```\nAnything else?")
 ''')
-os.chmod(OTHER, stat.S_IRWXU); MINE = f"'{OTHER}' --fast | cat"
+OTHER = program(OTHER); OTHER = f'"{OTHER}"' if WINDOWS else f"'{OTHER}'"; MINE = f"{OTHER} --fast" + ("" if WINDOWS else " | cat")
 r = run("today", "--sources", SOURCES, "--llm-command", MINE)
 check("command: today", r.returncode == 0 and "### By my LLM" in r.stdout and [c["args"] for c in r.calls] == [["--fast"]] * 2, r.stdout + r.stderr)
 r = run("topic", "chip", "law", "--sources", SOURCES, "--llm-command", MINE)
 check("command: topic, without a search of the web", r.returncode == 0 and "By my LLM." in r.stdout and "The web was not searched" in r.stdout and "/a/archive)" in r.stdout and ["articles"] not in [c["wants"] for c in r.calls], r.stdout + r.stderr)
 r = run("today", "--sources", SOURCES, "--llm-command", MINE, TEST_MODE="slips"); check("command: an answer of the wrong form is asked for once more", r.returncode == 0 and len(r.calls) == 3, r.stderr)
 r = run("today", "--sources", SOURCES, "--llm-command", MINE, TEST_MODE="babbles"); check("command: two answers of the wrong form are the end", r.returncode == 1 and len(r.calls) == 2 and "did not have the form" in r.stderr and not r.stdout, r.stderr)
-r = run("today", "--sources", SOURCES, "--llm-command", f"'{OTHER}'", TEST_MODE="fails"); check("command: what it complains about is said", r.returncode == 1 and len(r.calls) == 1 and "no such model" in r.stderr, r.stderr)
+r = run("today", "--sources", SOURCES, "--llm-command", OTHER, TEST_MODE="fails"); check("command: what it complains about is said", r.returncode == 1 and len(r.calls) == 1 and "no such model" in r.stderr, r.stderr)
 r = run("today", "--sources", SOURCES, "--llm-command", "no-such-llm"); check("command: one that is not there", r.returncode == 1 and "no-such-llm" in r.stderr, r.stderr)
-r = run("today", "--sources", SOURCES, "--llm-command", MINE, PATH="/usr/bin:/bin"); check("command: the usual folders are searched also without the user's PATH", r.calls[0]["path"].startswith("/usr/bin:/bin:") and "/opt/homebrew/bin" in r.calls[0]["path"], r.calls[:1])
+few, usual = (os.path.join(os.environ["SystemRoot"], "System32"), os.path.join(TMP, ".cargo\\bin")) if WINDOWS else ("/usr/bin:/bin", "/opt/homebrew/bin")
+r = run("today", "--sources", SOURCES, "--llm-command", MINE, PATH=few); check("command: the usual folders are searched also without the user's PATH", r.calls and r.calls[0]["path"].startswith(few + os.pathsep) and usual in r.calls[0]["path"], r.calls[:1])
 
 r = run("today", "--sources", SOURCES, "--llm", "off")
 check("off: today lists headlines, and asks no LLM", r.returncode == 0 and not r.calls and "The LLM is off" in r.stdout and f"- [Quake: what we know](http://127.0.0.1:{PORT}/secret/quake), W" in r.stdout and "\n  Only a teaser" in r.stdout and "headline only" not in r.stdout, r.stdout + r.stderr)
@@ -186,7 +194,7 @@ check("settings: the file is written at first", "enabled = true" in open(own).re
 def settings(text): open(own, "w").write(text)
 settings("[llm]\nenabled = false\n"); r = run("today", "--sources", SOURCES); check("settings: off", r.returncode == 0 and not r.calls and "The LLM is off" in r.stdout, r.stdout)
 r = run("today", "--sources", SOURCES, "--llm", "on"); check("settings: a flag comes first", "### The quake" in r.stdout and len(r.calls) == 2, r.stdout)
-settings(f'[llm]\ncommand = "{MINE}"\n'); r = run("today", "--sources", SOURCES); check("settings: a command", "### By my LLM" in r.stdout, r.stdout + r.stderr)
+settings(f'[llm]\ncommand = {json.dumps(MINE)}\n'); r = run("today", "--sources", SOURCES); check("settings: a command", "### By my LLM" in r.stdout, r.stdout + r.stderr)
 r = run("today", "--sources", SOURCES, "--llm-command", ""); check("settings: an empty command is Claude Code", "### The quake" in r.stdout, r.stdout + r.stderr)
 settings("[llm]\nenabled = no\n"); r = run("today", "--sources", SOURCES); check("settings: a mistake is named, and nothing is done", r.returncode == 2 and "config.toml" in r.stderr and not r.calls and not Site.seen, r.stderr)
 os.remove(own)
@@ -198,7 +206,7 @@ os.makedirs(W); open(os.path.join(W, "notes.md"), "w").write("# Mine"); open(os.
 r = run("today", "--sources", SOURCES, "--site", W); first = page("index.html"); today = page(day + ".html")
 check("site: today adds a page and the first page leads to it", r.returncode == 0 and not r.stdout and "file://" in r.stderr and f'href="{day}.html#story-1">The quake' in first and 'id="story-1"' in today and f'href="http://127.0.0.1:{PORT}/' in today, r.stderr + first)
 check("site: the days lead to each other", 'href="2020-01-01.html">Previous day' in today and f'href="{day}.html">Next day' in page("2020-01-01.html") and "An old story" in first, today)
-settings(f'[llm]\nenabled = true\n[site]\nfolder = "{W}"\n')
+settings(f'[llm]\nenabled = true\n[site]\nfolder = {json.dumps(W)}\n')
 r = run("topic", "chip", "law", "--from", "2026-01-01", "--to", "2026-01-02", "--sources", SOURCES, "--llm", "off"); r = run("topic", "chip", "law", "--sources", SOURCES)
 topics = [f for f in os.listdir(W) if f.startswith("topic-chip-law-") and f.endswith(".html")]
 check("site: a topic goes to the folder of the settings", r.returncode == 0 and len(topics) >= 1 and all(f'href="{t}"' in page("index.html") for t in topics), r.stderr + str(topics))

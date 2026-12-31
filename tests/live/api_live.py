@@ -4,6 +4,8 @@
 Loopback only.
 """
 import base64, http.client, http.server, json, os, re, socket, subprocess, sys, threading, time
+# A client that goes away is no news.
+http.server.ThreadingHTTPServer.handle_error = lambda *a: None
 NEWSCRAWLER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("NEWSCRAWLER_", "FIRECRAWL"))} | {"FIRECRAWL_CLOUD": "off"}
 results = []

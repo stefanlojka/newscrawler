@@ -14,6 +14,7 @@
 //! never needed: without it, or when it is damaged, pages are fetched whole.
 
 use crate::api::{Fields, Page, ScrapeSpec, Scraped};
+use crate::folder::{links_to, no_links};
 use crate::net::Response;
 use crate::scrape::Landing;
 use crate::text::why;
@@ -101,7 +102,7 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
-/// Opens what is there or makes it. Never what a link leads to.
+/// Opens what is there or makes it. Never what a link leads to, nor a file that has another name as well.
 fn open(path: &Path) -> io::Result<File> {
     let how = || {
         let mut o = OpenOptions::new();
@@ -111,8 +112,17 @@ fn open(path: &Path) -> io::Result<File> {
     if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
         fs::remove_file(path)?;
     }
-    match crate::folder::no_links(how().create_new(true)).open(path) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => crate::folder::no_links(&mut how()).open(path),
+    let make = || no_links(how().create_new(true)).open(path);
+    match make() {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let f = no_links(&mut how()).open(path)?;
+            if links_to(&f) <= 1 {
+                return Ok(f);
+            }
+            drop(f);
+            fs::remove_file(path)?;
+            make()
+        }
         other => other,
     }
 }
