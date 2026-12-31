@@ -1,14 +1,29 @@
 # newscrawler
 
-[firecrawl-blood](https://github.com/firecrawl/firecrawl-blood) 0.6.0, rewritten in Rust. It turns web pages, whole sites and documents into Markdown on your own machine, serves the Firecrawl v2 API, and gives Firecrawl's tools to AI agents over MCP.
+A news reader and web crawler for the command line, in Rust.
 
-firecrawl-blood is itself a port of [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local), Firecrawl's own Rust program. If you want the supported one, use that. This is not an official release.
+- **News.** `newscrawler today` sums up the important news of the day, and `newscrawler topic` what happened about a topic in a time frame, with links to every article. The reports can be a website on your own machine.
+- **Crawling.** It turns web pages, whole sites and documents into Markdown, serves the Firecrawl v2 API, and gives Firecrawl's tools to AI agents over MCP.
 
-## Build
+![The first page of the website, with made-up news: the overview of a day, and its headlines in three sections](media/website.png)
 
-Rust 1.91 or newer:
+The crawler is [firecrawl-blood](https://github.com/firecrawl/firecrawl-blood) 0.6.0, rewritten in Rust and extended by [stefanlojka](https://github.com/stefanlojka) in December 2026. firecrawl-blood is itself a port of [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local), Firecrawl's own Rust program. If you want the supported one, use that. This is not an official release, and has no connection with Firecrawl.
+
+**What is tested:** newscrawler has only been run on macOS. It has code for Linux and Windows that nobody has tried yet. Requests and logins to the real Firecrawl Cloud are untried as well; the tests use a stand-in.
+
+## Install
+
+You need [Rust](https://rustup.rs) 1.91 or newer and a C compiler (on macOS: `xcode-select --install`).
 
 ```sh
+cargo install --locked --git https://github.com/stefanlojka/newscrawler
+```
+
+Or from a copy of the source:
+
+```sh
+git clone https://github.com/stefanlojka/newscrawler
+cd newscrawler
 cargo build --release      # the program is target/release/newscrawler
 ```
 
@@ -161,4 +176,4 @@ python3 tests/live/crawl_hostile.py target/release/newscrawler   # and the other
 
 ## License
 
-[AGPL-3.0](LICENSE), as firecrawl-blood and Firecrawl Local, from which this is derived. If you pass the program on or let others use a changed version over a network, you have to offer them its source. The descriptions of the MCP tools come from [firecrawl-mcp](https://github.com/firecrawl/firecrawl-mcp-server) 3.47.0 ([MIT](licenses/firecrawl-mcp-LICENSE.txt), Copyright (c) 2025 vrknetha).
+[AGPL-3.0](LICENSE), as firecrawl-blood and Firecrawl Local, from which this is derived. It is a modified version: stefanlojka rewrote it in Rust and added the news reports in December 2026. [Differences](#differences) lists the changes. If you pass the program on or let others use a changed version over a network, you have to offer them its source. The descriptions of the MCP tools come from [firecrawl-mcp](https://github.com/firecrawl/firecrawl-mcp-server) 3.47.0 ([MIT](licenses/firecrawl-mcp-LICENSE.txt), Copyright (c) 2025 vrknetha).

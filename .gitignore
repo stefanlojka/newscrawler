@@ -2,3 +2,4 @@
 __pycache__/
 # The reports and their website, made anew every day.
 /today
+.DS_Store
