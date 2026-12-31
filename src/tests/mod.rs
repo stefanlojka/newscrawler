@@ -15,6 +15,7 @@ use crate::scrape::{Tools, scrape_page};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -40,18 +41,26 @@ pub struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
+    wait: Duration,
 }
 
 /// The connection is closed without an answer.
 pub const HANGS_UP: u16 = 0;
 
 pub fn reply(status: u16, body: impl Into<Vec<u8>>) -> Reply {
-    Reply { status, headers: vec![], body: body.into() }
+    Reply { status, headers: vec![], body: body.into(), wait: Duration::ZERO }
 }
 
 impl Reply {
     pub fn with(mut self, name: &'static str, value: impl Into<String>) -> Reply {
         self.headers.push((name, value.into()));
+        self
+    }
+
+    /// Sends it only after `wait`. A site that sleeps by itself would hold up a thread of the runtime that it
+    /// shares with the client, and with it the client's timeouts.
+    pub fn after(mut self, wait: Duration) -> Reply {
+        self.wait = wait;
         self
     }
 }
@@ -94,6 +103,9 @@ impl Site {
                     asked.host = asked.header("host").to_owned();
                     seen.lock().unwrap().push(asked.clone());
                     let r = answer(&asked);
+                    if !r.wait.is_zero() {
+                        tokio::time::sleep(r.wait).await;
+                    }
                     if r.status == HANGS_UP {
                         return;
                     }

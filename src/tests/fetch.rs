@@ -57,10 +57,8 @@ async fn a_connection_that_breaks_is_tried_once_more_unless_that_could_do_someth
 #[tokio::test(flavor = "multi_thread")]
 async fn a_timeout_covers_the_whole_exchange_and_a_large_body_is_cut_off() {
     let site = Site::new(|a| {
-        if a.path == "/slow" {
-            std::thread::sleep(Duration::from_millis(400));
-        }
-        reply(200, vec![b'x'; 5000])
+        let wait = if a.path == "/slow" { 400 } else { 0 };
+        reply(200, vec![b'x'; 5000]).after(Duration::from_millis(wait))
     })
     .await;
     let get = |path: &str, ms, max| Request::new(Method::GET, format!("http://e.com{path}"), Duration::from_millis(ms), max);
