@@ -190,7 +190,9 @@ fn init_adds_the_server_to_the_tools_that_are_there_once() {
     assert_eq!(w.text(cursor), old);
     assert_eq!(w.init(&[]).0, 0);
     let first = w.text(cursor);
-    assert!(first.contains(&format!("\"firecrawl\": {{\"command\":\"{}\",\"args\":[\"mcp\"]}}", w.at.join("bin/newscrawler").display())), "{first}");
+    // Windows has a longer form of a path, which other programs don't take.
+    let program = w.at.join("bin").join("newscrawler").display().to_string().replace(r"\\?\", "");
+    assert!(first.contains(&format!("\"firecrawl\": {{\"command\":{},\"args\":[\"mcp\"]}}", crate::api::quoted(&program))), "{first}");
     assert_eq!(w.text("h/.cursor/mcp.json.firecrawl-bak"), old);
     assert!(w.text("h/.codex/config.toml").starts_with("model = \"m\"\n\n[mcp_servers.firecrawl]\n"));
     assert!(!w.at.join("h/.claude.json").exists() && !w.at.join("h/.gemini/settings.json").exists());

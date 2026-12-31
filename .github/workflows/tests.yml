@@ -62,6 +62,7 @@ jobs:
       - run: cargo build --release --locked --bins --tests
       - run: cargo test --release --locked
       - name: The program against sites on this machine
+        if: ${{ !cancelled() }}
         run: |
           python=$(command -v python3 || command -v python)
           program=target/release/newscrawler
