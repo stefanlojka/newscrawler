@@ -78,4 +78,7 @@ jobs:
           cd out
           sha256sum newscrawler-* > SHA256SUMS
           cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag --title "newscrawler ${GITHUB_REF_NAME#v}" newscrawler-* SHA256SUMS
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          # All but its first line, which is the title.
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq '.message | sub("^[^\n]*\n+"; "")' > ../notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file ../notes.md --title "newscrawler ${GITHUB_REF_NAME#v}" newscrawler-* SHA256SUMS
