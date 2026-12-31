@@ -1,0 +1,53 @@
+[package]
+name = "newscrawler"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.91"
+description = "firecrawl-blood, rewritten in Rust: scrape, crawl and map sites on your own machine, with Firecrawl's API and MCP tools"
+readme = "README.md"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anydoc = "0.2.5"
+base64 = "0.23.1"
+encoding_rs = "0.8.44"
+feed-rs = "3.1.1"
+flate2 = "1.2.0"
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+html-escape = "0.3.1"
+http-body-util = "0.1"
+httpdate = "1.0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = "1"
+memchr = "2.8.4"
+pdf-inspector = "1.27.2"
+percent-encoding = "2.3.2"
+psl = "2.1.284"
+regex = "1.13.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = "1.16.0"
+serde_json = { version = "1.0.158", features = ["preserve_order", "raw_value"] }
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "process", "io-util", "io-std"] }
+toml_edit = "0.25"
+url = "2.5.9"
+webpki-roots = "1.0.12"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.clippy]
+# An answer to a tool call is made once per call, so its size does not matter.
+result_large_err = "allow"

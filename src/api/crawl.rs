@@ -1,0 +1,1020 @@
+//! One crawl, batch or map as a state machine: results go in, the next things to fetch come out.
+//! The host decides how to fetch and how many run at once, up to the job's own limit.
+
+use super::robots::{Robots, robots_allowed};
+use super::scope::*;
+use super::{Fault, ScrapeSpec, bad};
+use std::collections::{HashSet, VecDeque};
+use url::Url;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SitemapUse {
+    #[default]
+    Include,
+    Skip,
+    Only,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrawlSpec {
+    pub url: String,
+    pub limit: usize,
+    /// Links followed from the start page.
+    pub max_depth: usize,
+    pub include_paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    /// Match the patterns against the whole URL and not only its path.
+    pub patterns_on_url: bool,
+    pub entire_domain: bool,
+    pub subdomains: bool,
+    pub external: bool,
+    pub sitemap: SitemapUse,
+    pub ignore_robots: bool,
+    /// Pages that differ only in their query count as one.
+    pub ignore_query: bool,
+    pub concurrency: usize,
+    /// Between pages, instead of the site's own Crawl-delay. 0 keeps to that.
+    pub delay_ms: u64,
+    pub page: ScrapeSpec,
+}
+
+impl Default for CrawlSpec {
+    fn default() -> Self {
+        CrawlSpec {
+            url: String::new(),
+            limit: 100,
+            max_depth: usize::MAX,
+            include_paths: vec![],
+            exclude_paths: vec![],
+            patterns_on_url: false,
+            entire_domain: false,
+            subdomains: false,
+            external: false,
+            sitemap: SitemapUse::Include,
+            ignore_robots: false,
+            ignore_query: false,
+            concurrency: 8,
+            delay_ms: 0,
+            page: ScrapeSpec::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchSpec {
+    pub urls: Vec<String>,
+    pub concurrency: usize,
+    pub page: ScrapeSpec,
+}
+
+impl Default for BatchSpec {
+    fn default() -> Self {
+        BatchSpec { urls: vec![], concurrency: 16, page: ScrapeSpec::default() }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MapSpec {
+    pub url: String,
+    pub limit: usize,
+    /// Links without this in them do not use up the limit. `Crawl::links` leaves them out.
+    pub search: String,
+    pub subdomains: bool,
+    pub sitemap: SitemapUse,
+    pub ignore_query: bool,
+    pub include_paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    pub patterns_on_url: bool,
+}
+
+impl Default for MapSpec {
+    fn default() -> Self {
+        MapSpec {
+            url: String::new(),
+            limit: 5000,
+            search: String::new(),
+            subdomains: true,
+            sitemap: SitemapUse::Include,
+            ignore_query: false,
+            include_paths: vec![],
+            exclude_paths: vec![],
+            patterns_on_url: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    Robots,
+    Sitemap,
+    Page,
+}
+
+/// One thing to fetch.
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub url: String,
+    pub purpose: Purpose,
+    pub timeout_ms: u64,
+    /// Whether to follow redirects. If not, answer `Landed::Moved`.
+    pub follow: bool,
+    /// Whether the links of the page are of use.
+    pub want_links: bool,
+    /// The site this job is about, as `site_domain` gives it. A sitemap elsewhere may be read only
+    /// over https and never from a private address.
+    pub site: String,
+    /// Its place in the order pages were found.
+    pub index: usize,
+    /// Whether the caller named this site. If not, `is_private_header` says which of the caller's
+    /// headers must stay away from it.
+    pub named: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    Fetch(Task),
+    /// A crawl delay, or a pause the site asked for: ask again in `ms`.
+    Wait {
+        ms: u64,
+    },
+    /// Everything there is to do is being done: ask again after the next `landed`.
+    Busy,
+    Done,
+}
+
+/// What came of a task. For a robots.txt or a sitemap that is not there, use an empty one.
+#[derive(Clone, Debug)]
+pub enum Landed {
+    Robots(Robots),
+    Sitemap(Sitemap),
+    /// `url` is where the page was in the end.
+    Page {
+        url: String,
+        links: Vec<String>,
+    },
+    Moved {
+        to: String,
+    },
+    Failed(Fault),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sitemap {
+    pub urls: Vec<String>,
+    /// The URLs are of more sitemaps.
+    pub is_index: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PageFault {
+    pub url: String,
+    pub code: String,
+    pub error: String,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Crawl,
+    Batch,
+    Map,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Robots,
+    Sitemaps,
+    Pages,
+    Done,
+}
+
+/// What a crawl has to know to go on another time. `Crawl::recall` takes these back in the same order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The next page that was found. Its place in that order is its index.
+    Found { url: String, depth: usize, hops: usize },
+    /// The page with this index came. The host says so, with what it knows about the page.
+    Kept { index: usize },
+    /// It came, but the host has lost it since.
+    Lost { index: usize },
+    /// It led to another address, which was found as well or known already.
+    Moved { index: usize },
+    /// A link that robots.txt keeps the crawl from.
+    Blocked { url: String, depth: usize },
+}
+
+/// Whether a page is still to come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fate {
+    Open,
+    Kept,
+    Gone,
+}
+
+/// A URL that was accepted, and how many links deep it was found.
+#[derive(Clone, Debug)]
+struct Stop {
+    url: String,
+    depth: usize,
+    /// Redirects in a row that led here.
+    hops: usize,
+    /// How often the site put it off, and whether it did so for longer than this job waits.
+    put_off: usize,
+    refused: bool,
+    /// Only while notes are taken.
+    fate: Fate,
+}
+
+impl Stop {
+    fn at(url: String, depth: usize, hops: usize) -> Stop {
+        Stop { url, depth, hops, put_off: 0, refused: false, fate: Fate::Open }
+    }
+}
+
+/// The sets hash with a random key, so that a site cannot make its links collide.
+#[derive(Debug)]
+pub struct Crawl {
+    kind: Kind,
+    spec: CrawlSpec,
+    scope: Scope,
+    robots: Robots,
+    stage: Stage,
+    sitemaps: Vec<String>,
+    sitemap_at: usize,
+    sitemaps_read: HashSet<String>,
+    /// Page URLs from the sitemaps. With a search or patterns, only those that they keep.
+    listed: Vec<String>,
+    listed_cap: usize,
+    /// How many the sitemaps had in all, and when the search among them ends.
+    seen: usize,
+    search_until_ms: u64,
+    needle: String,
+    /// Whether that search ended before the last sitemap.
+    cut_short: bool,
+    stops: Vec<Stop>,
+    sent: usize,
+    active: usize,
+    kept: usize,
+    /// Links as written, so that one repeated on every page is parsed once.
+    raw: HashSet<String>,
+    /// Links in their canonical form.
+    visited: HashSet<String>,
+    next_at_ms: u64,
+    /// What the site put off: pages by their index, and a sitemap.
+    again: VecDeque<usize>,
+    sitemap_again: Option<String>,
+    /// Until when nothing is fetched, how long that was for in all, and how many answers in a row
+    /// asked for more than there is.
+    paused_until_ms: u64,
+    paused_ms: u64,
+    refusals: usize,
+    /// What a person who waits for this job should hear. The host takes the lines out.
+    pub told: Vec<String>,
+    /// A map's links, in the order found.
+    candidates: Vec<String>,
+    pub errors: Vec<PageFault>,
+    /// What robots.txt kept the crawl from.
+    pub blocked: Vec<String>,
+    /// Whether `notes` are taken. The host takes them out.
+    noting: bool,
+    pub notes: Vec<Note>,
+    /// Links that robots.txt forbade in an earlier run, to ask about again.
+    held: Vec<(String, usize)>,
+    /// How many pages, from the first, are settled, and which ones will not come, in order.
+    front: usize,
+    gone: Vec<usize>,
+}
+
+const HOPS_MAX: usize = 10;
+const SITEMAPS_MAX: usize = 50;
+const SITEMAPS_QUEUED: usize = 1000;
+/// How long sitemaps are read for the sake of a search or a pattern alone.
+const SEARCH_MS: u64 = 10_000;
+/// The most addresses that one sitemap may hold, by their protocol. A search looks at no more of one.
+const SITEMAP_URLS: usize = 50_000;
+/// The most that all pauses for Retry-After may come to.
+const PAUSES_MS: u64 = 30_000;
+/// How often one page may be put off.
+const PUT_OFF_MAX: usize = 5;
+/// After so many answers in a row that ask for a longer pause, the site is left alone.
+const REFUSALS_MAX: usize = 3;
+const ROBOTS_TIMEOUT_MS: u64 = 10_000;
+const SITEMAP_TIMEOUT_MS: u64 = 15_000;
+
+/// `url`, and the scope of a job that starts there.
+fn start_at(url: &str) -> Result<(String, Scope), Fault> {
+    let url = page_url(url)?;
+    let p = Url::parse(&url).map_err(|_| bad("Invalid URL."))?;
+    let host = bare_host(p.host_str().unwrap_or_default());
+    let scope = Scope { domain: site_domain(&host), host, path: p.path().to_owned(), prefix: scope_prefix(p.path()), ..Scope::default() };
+    Ok((url, scope))
+}
+
+impl Crawl {
+    fn machine(kind: Kind, spec: CrawlSpec, scope: Scope, stage: Stage, listed_cap: usize) -> Crawl {
+        Crawl {
+            kind,
+            spec,
+            scope,
+            robots: Robots::default(),
+            stage,
+            sitemaps: vec![],
+            sitemap_at: 0,
+            sitemaps_read: HashSet::new(),
+            listed: vec![],
+            listed_cap,
+            seen: 0,
+            search_until_ms: 0,
+            needle: String::new(),
+            cut_short: false,
+            stops: vec![],
+            sent: 0,
+            active: 0,
+            kept: 0,
+            raw: HashSet::new(),
+            visited: HashSet::new(),
+            next_at_ms: 0,
+            again: VecDeque::new(),
+            sitemap_again: None,
+            paused_until_ms: 0,
+            paused_ms: 0,
+            refusals: 0,
+            told: vec![],
+            candidates: vec![],
+            errors: vec![],
+            blocked: vec![],
+            noting: false,
+            notes: vec![],
+            held: vec![],
+            front: 0,
+            gone: vec![],
+        }
+    }
+
+    pub fn new(mut spec: CrawlSpec) -> Result<Crawl, Fault> {
+        let (url, scope) = start_at(&spec.url)?;
+        let scope = Scope {
+            entire_domain: spec.entire_domain,
+            subdomains: spec.subdomains,
+            external: spec.external,
+            full_url: spec.patterns_on_url,
+            includes: patterns(&spec.include_paths)?,
+            excludes: patterns(&spec.exclude_paths)?,
+            ..scope
+        };
+        spec.url = url;
+        spec.limit = spec.limit.max(1);
+        spec.concurrency = spec.concurrency.clamp(1, 64);
+        let cap = spec.limit.saturating_mul(4);
+        let ignore_robots = spec.ignore_robots;
+        let mut c = Crawl::machine(Kind::Crawl, spec, scope, Stage::Robots, cap);
+        if ignore_robots {
+            c.start_sitemaps();
+        }
+        Ok(c)
+    }
+
+    /// Pages that are known beforehand. A URL given twice is fetched twice, as the caller asked.
+    pub fn batch(b: BatchSpec) -> Crawl {
+        let spec = CrawlSpec { limit: b.urls.len(), concurrency: b.concurrency.clamp(1, 128), page: b.page, ..CrawlSpec::default() };
+        let mut c = Crawl::machine(Kind::Batch, spec, Scope::default(), Stage::Pages, 0);
+        c.stops = b.urls.into_iter().map(|u| Stop::at(u, 0, 0)).collect();
+        c
+    }
+
+    /// The URLs of a site, from its sitemaps and its start page. Read them with `Crawl::links`.
+    pub fn map(m: MapSpec) -> Result<Crawl, Fault> {
+        let (url, scope) = start_at(&m.url)?;
+        let scope = Scope {
+            entire_domain: true,
+            subdomains: m.subdomains,
+            full_url: m.patterns_on_url,
+            includes: patterns(&m.include_paths)?,
+            excludes: patterns(&m.exclude_paths)?,
+            ..scope
+        };
+        let limit = m.limit.clamp(1, 100_000_000);
+        let spec = CrawlSpec { url, limit, sitemap: m.sitemap, ignore_query: m.ignore_query, concurrency: 1, ..CrawlSpec::default() };
+        let mut c = Crawl::machine(Kind::Map, spec, scope, Stage::Robots, limit * 2);
+        c.needle = m.search.to_lowercase();
+        Ok(c)
+    }
+
+    /// Takes notes from here on. Call it before the first `next`.
+    pub fn take_notes(&mut self) {
+        self.noting = true;
+    }
+
+    fn note(&mut self, n: Note) {
+        if self.noting {
+            self.notes.push(n);
+        }
+    }
+
+    /// Takes back a note of an earlier run of the same crawl, after `take_notes` and before the first
+    /// `next`. Answers whether it can be one: a page of another site can't. What was found and didn't come
+    /// is asked for again, and so are robots.txt and the sitemaps. `counts` doesn't know such a crawl.
+    pub fn recall(&mut self, n: &Note) -> bool {
+        match n {
+            Note::Found { url, depth, hops } => {
+                let k = canonical(url);
+                if k.is_empty() || *hops > HOPS_MAX {
+                    return false;
+                }
+                let key = self.visit_key(&k);
+                let is_start = self.stops.is_empty() && key == self.visit_key(&canonical(&self.spec.url));
+                if !is_start && !self.scope.allows(url) {
+                    return false;
+                }
+                // A page that redirected to its own address is the only one found twice.
+                if !self.visited.insert(key) && (*hops == 0 || !self.visited.insert(format!("redirect {url}"))) {
+                    return false;
+                }
+                self.stops.push(Stop::at(url.clone(), *depth, *hops));
+            }
+            Note::Kept { index } => {
+                if !self.is_open(*index) {
+                    return false;
+                }
+                self.stops[*index].fate = Fate::Kept;
+                self.kept += 1;
+            }
+            Note::Lost { index } => {
+                let Some(s) = self.stops.get_mut(*index).filter(|s| s.fate == Fate::Kept) else { return false };
+                s.fate = Fate::Open;
+                self.kept -= 1;
+            }
+            Note::Moved { index } => {
+                if !self.is_open(*index) {
+                    return false;
+                }
+                self.lose(*index);
+            }
+            Note::Blocked { url, depth } => self.held.push((url.clone(), *depth)),
+        }
+        true
+    }
+
+    fn is_open(&self, index: usize) -> bool {
+        self.stops.get(index).is_some_and(|s| s.fate == Fate::Open)
+    }
+
+    /// The page with this index will not come.
+    fn lose(&mut self, index: usize) {
+        if self.noting {
+            self.stops[index].fate = Fate::Gone;
+            self.gone.insert(self.gone_before(index), index);
+        }
+    }
+
+    fn gone_before(&self, index: usize) -> usize {
+        self.gone.partition_point(|&g| g < index)
+    }
+
+    /// How many pages were found.
+    pub fn found(&self) -> usize {
+        self.stops.len()
+    }
+
+    /// How many of them, from the first, have come or will not come. Needs notes, as `place` does.
+    pub fn settled(&mut self) -> usize {
+        while self.stops.get(self.front).is_some_and(|s| s.fate != Fate::Open) {
+            self.front += 1;
+        }
+        self.front
+    }
+
+    /// How many pages come before the one with this index, if all come that still may. It is certain once
+    /// `settled` has passed the index.
+    pub fn place(&self, index: usize) -> usize {
+        index - self.gone_before(index)
+    }
+
+    /// The most pages to fetch at once.
+    pub fn width(&self) -> usize {
+        if self.delay_ms() > 0 { 1 } else { self.spec.concurrency }
+    }
+
+    /// The address it starts from.
+    pub fn start(&self) -> &str {
+        &self.spec.url
+    }
+
+    /// How its pages are to be scraped.
+    pub fn page_spec(&self) -> &ScrapeSpec {
+        &self.spec.page
+    }
+
+    /// Pages known so far that fit in the limit, and those already here.
+    pub fn counts(&self) -> (usize, usize) {
+        let waiting = self.active + self.again.len() + (self.stops.len() - self.sent);
+        let total = (self.kept + waiting).min(self.spec.limit.max(self.kept));
+        (if self.stage == Stage::Done { self.kept } else { total }, self.kept)
+    }
+
+    /// All pages it was asked for, when they were known beforehand, or else those that came back.
+    pub fn final_count(&self) -> usize {
+        if self.kind == Kind::Batch { self.stops.len() } else { self.kept }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.stage == Stage::Done
+    }
+
+    /// Ends the job: `next` answers `Done`, and what is still on its way is ignored.
+    pub fn stop(&mut self) {
+        self.stage = Stage::Done;
+    }
+
+    fn delay_ms(&self) -> u64 {
+        if self.spec.delay_ms > 0 { self.spec.delay_ms } else { self.robots.delay_ms }
+    }
+
+    /// The wait between pages that the site's robots.txt asked for and gets, or 0.
+    pub fn site_delay_ms(&self) -> u64 {
+        if self.spec.delay_ms > 0 { 0 } else { self.robots.delay_ms }
+    }
+
+    fn origin(&self) -> String {
+        Url::parse(&self.spec.url).map(|p| p.origin().ascii_serialization()).unwrap_or_default()
+    }
+
+    fn start_sitemaps(&mut self) {
+        self.stage = Stage::Sitemaps;
+        if self.spec.sitemap != SitemapUse::Skip {
+            self.sitemaps = self.robots.sitemaps.clone();
+            self.sitemaps.push(format!("{}/sitemap.xml", self.origin()));
+        }
+    }
+
+    /// Everything but the pages is fetched one at a time.
+    fn next_sitemap(&mut self, now_ms: u64) -> Option<Task> {
+        if self.listed.len() >= self.listed_cap || self.refusals >= REFUSALS_MAX {
+            return None;
+        }
+        let mut url = self.sitemap_again.take();
+        while url.is_none() && self.sitemap_at < self.sitemaps.len() {
+            if self.sitemaps_read.len() >= SITEMAPS_MAX {
+                self.cut_short = true;
+                return None;
+            }
+            let u = self.sitemaps[self.sitemap_at].clone();
+            self.sitemap_at += 1;
+            if self.sitemaps_read.insert(u.clone()) && !u.is_empty() {
+                url = Some(u);
+            }
+        }
+        let url = url?;
+        let left = if self.search_until_ms == 0 { SITEMAP_TIMEOUT_MS } else { self.search_until_ms.saturating_sub(now_ms) };
+        if left == 0 {
+            self.cut_short = true;
+            return None;
+        }
+        Some(self.site_task(url, Purpose::Sitemap, left.min(SITEMAP_TIMEOUT_MS), false))
+    }
+
+    /// A task for a file about the site.
+    fn site_task(&self, url: String, purpose: Purpose, timeout_ms: u64, follow: bool) -> Task {
+        Task { url, purpose, timeout_ms, follow, want_links: false, site: self.scope.domain.clone(), index: 0, named: true }
+    }
+
+    fn start_pages(&mut self) {
+        self.stage = Stage::Pages;
+        let listed = std::mem::take(&mut self.listed);
+        let start = self.spec.url.clone();
+        let from_start = self.spec.sitemap != SitemapUse::Only;
+        if self.kind == Kind::Map {
+            self.candidates = listed;
+            if from_start {
+                self.stops.push(Stop::at(start, 0, 0));
+            }
+            return;
+        }
+        // The start page is asked about like any other.
+        if from_start && self.visited.insert(self.visit_key(&canonical(&start))) {
+            if robots_allowed(&self.robots, &robots_target(&start)) { self.find(start, 0, 0) } else { self.blocked.push(start) }
+        }
+        self.go_on();
+        for u in listed {
+            self.offer(&u, 1);
+        }
+    }
+
+    /// Asks robots.txt again about what an earlier run found.
+    fn go_on(&mut self) {
+        if !self.noting {
+            return;
+        }
+        for i in 0..self.stops.len() {
+            let s = &self.stops[i];
+            let k = if s.depth > 0 && s.hops == 0 { canonical(&s.url) } else { s.url.clone() };
+            if s.fate != Fate::Open || self.allows(&s.url, &k) {
+                continue;
+            }
+            self.blocked.push(s.url.clone());
+            self.lose(i);
+        }
+        for (url, depth) in std::mem::take(&mut self.held) {
+            let k = canonical(&url);
+            if self.allows(&url, &k) {
+                self.offer(&url, depth);
+            } else if self.scope.allows(&url) && self.visited.insert(self.visit_key(&k)) {
+                self.blocked.push(url);
+            }
+        }
+        self.pass_settled();
+    }
+
+    /// Goes past pages that an earlier run settled.
+    fn pass_settled(&mut self) {
+        while self.stops.get(self.sent).is_some_and(|s| s.fate != Fate::Open) {
+            self.sent += 1;
+        }
+    }
+
+    /// The index of the next page that nobody has asked for.
+    fn take_next(&mut self) -> usize {
+        let i = self.sent;
+        self.sent += 1;
+        self.pass_settled();
+        i
+    }
+
+    /// Whether robots.txt allows a link, also in its canonical form `k`, without its final slash: that is
+    /// what a host may try next.
+    fn allows(&self, url: &str, k: &str) -> bool {
+        robots_allowed(&self.robots, &robots_target(url)) && robots_allowed(&self.robots, &robots_target(k))
+    }
+
+    /// Queues a page.
+    fn find(&mut self, url: String, depth: usize, hops: usize) {
+        self.note(Note::Found { url: url.clone(), depth, hops });
+        self.stops.push(Stop::at(url, depth, hops));
+    }
+
+    fn block(&mut self, url: String, depth: usize) {
+        self.note(Note::Blocked { url: url.clone(), depth });
+        self.blocked.push(url);
+    }
+
+    /// `k` without its query, when that does not count.
+    fn page_of<'a>(&self, k: &'a str) -> &'a str {
+        if self.spec.ignore_query { up_to(k, '?') } else { k }
+    }
+
+    /// The same for every spelling of a page: "https://e.com" is "https://e.com/".
+    fn visit_key(&self, k: &str) -> String {
+        let p = self.page_of(k);
+        let Some(host) = p.find("://").map(|i| i + 3) else { return p.to_owned() };
+        let end = p[host..].find(['/', '?']).map_or(p.len(), |i| host + i);
+        if p[end..].starts_with('/') { p.to_owned() } else { format!("{}/{}", &p[..end], &p[end..]) }
+    }
+
+    /// Queues a link if it is new, in scope and allowed. A login in it is left out.
+    fn offer(&mut self, found: &str, depth: usize) {
+        if !self.raw.insert(found.to_owned()) {
+            return;
+        }
+        let link = without_login(found);
+        if !self.scope.allows(&link) {
+            return;
+        }
+        let k = canonical(&link);
+        if k.is_empty() || !self.visited.insert(self.visit_key(&k)) {
+            return;
+        }
+        let url = up_to(&link, '#').to_owned();
+        if self.allows(&url, &k) { self.find(url, depth, 0) } else { self.block(url, depth) }
+    }
+
+    /// What to do now. Call it until it stops answering `Fetch`.
+    pub fn next(&mut self, now_ms: u64) -> Step {
+        if self.stage == Stage::Robots || self.stage == Stage::Sitemaps {
+            if self.active > 0 {
+                return Step::Busy;
+            }
+            if self.paused_until_ms > now_ms {
+                return Step::Wait { ms: self.paused_until_ms - now_ms };
+            }
+            let task = if self.stage == Stage::Robots {
+                Some(self.site_task(format!("{}/robots.txt", self.origin()), Purpose::Robots, ROBOTS_TIMEOUT_MS, true))
+            } else {
+                self.next_sitemap(now_ms)
+            };
+            if let Some(t) = task {
+                self.active = 1;
+                return Step::Fetch(t);
+            }
+            self.start_pages();
+        }
+        if self.stage == Stage::Done {
+            return Step::Done;
+        }
+        if (!self.again.is_empty() || self.sent < self.stops.len()) && self.kept + self.active < self.spec.limit {
+            if self.active >= self.width() {
+                return Step::Busy;
+            }
+            let at_ms = self.next_at_ms.max(self.paused_until_ms);
+            if at_ms > now_ms {
+                return Step::Wait { ms: at_ms - now_ms };
+            }
+            let index = self.again.pop_front().unwrap_or_else(|| self.take_next());
+            self.active += 1;
+            let stop = &self.stops[index];
+            return Step::Fetch(Task {
+                url: stop.url.clone(),
+                purpose: Purpose::Page,
+                timeout_ms: self.spec.page.timeout_ms,
+                follow: self.kind != Kind::Crawl,
+                want_links: match self.kind {
+                    Kind::Crawl => stop.depth < self.spec.max_depth && self.spec.sitemap != SitemapUse::Only,
+                    Kind::Batch => false,
+                    Kind::Map => true,
+                },
+                site: self.scope.domain.clone(),
+                index,
+                named: self.kind == Kind::Batch || is_same_site(&self.spec.url, &stop.url),
+            });
+        }
+        if self.active > 0 {
+            return Step::Busy;
+        }
+        self.stage = Stage::Done;
+        Step::Done
+    }
+
+    /// Takes a result. Answers whether the page counts, which it does not when the job was stopped.
+    pub fn landed(&mut self, task: &Task, got: Landed, now_ms: u64) -> bool {
+        if self.stage == Stage::Done || self.active == 0 {
+            return false;
+        }
+        self.active -= 1;
+        match task.purpose {
+            Purpose::Robots => {
+                if let Landed::Robots(r) = got {
+                    self.robots = r;
+                }
+                self.start_sitemaps();
+                return false;
+            }
+            Purpose::Sitemap => {
+                if let Landed::Sitemap(s) = got {
+                    self.read(s, now_ms);
+                }
+                return false;
+            }
+            Purpose::Page => {}
+        }
+        let Some(stop) = self.stops.get(task.index) else { return false };
+        let (refused, depth) = (stop.refused, stop.depth);
+        if self.delay_ms() > 0 {
+            self.next_at_ms = now_ms.saturating_add(self.delay_ms());
+        }
+        if !refused {
+            self.refusals = 0;
+        }
+        let mut counts = false;
+        match got {
+            Landed::Page { url, links } => {
+                counts = true;
+                self.kept += 1;
+                self.stops[task.index].fate = Fate::Kept;
+                if self.kind == Kind::Map {
+                    self.candidates.push(url);
+                    self.candidates.extend(links);
+                } else if task.want_links {
+                    for l in &links {
+                        self.offer(l, depth + 1);
+                    }
+                }
+            }
+            Landed::Moved { to } => self.moved(task.index, to, now_ms),
+            Landed::Failed(f) => self.miss(task.index, f, now_ms),
+            Landed::Robots(_) | Landed::Sitemap(_) => {}
+        }
+        if refused && self.refusals >= REFUSALS_MAX {
+            self.give_up(now_ms);
+        }
+        counts
+    }
+
+    /// For a task that the site answered with "come back in `wait_ms`". Answers whether the job does: it
+    /// then fetches nothing until that is over, and asks for the same thing again. If it does not, hand in
+    /// what came with `landed`. Pages of a batch are on many sites, and one does not hold up the others.
+    pub fn put_off(&mut self, task: &Task, wait_ms: u64, now_ms: u64) -> bool {
+        if self.stage == Stage::Done || self.active == 0 || self.kind == Kind::Batch {
+            return false;
+        }
+        let page = task.purpose == Purpose::Page;
+        if page && (self.stops.get(task.index).is_none_or(|s| s.put_off >= PUT_OFF_MAX) || site_domain(&host_key(&task.url)) != self.scope.domain) {
+            return false;
+        }
+        // Pages that were fetched side by side share one pause.
+        let until = now_ms.saturating_add(wait_ms.max(1000));
+        let more = until.saturating_sub(self.paused_until_ms.max(now_ms));
+        if self.paused_ms.saturating_add(more) > PAUSES_MS {
+            self.refusals += 1;
+            if page {
+                self.stops[task.index].refused = true;
+            } else {
+                self.told.push(format!(
+                    "{} asks for a longer pause than newscrawler makes ({} s in all), so it was not read.",
+                    clip(&task.url),
+                    PAUSES_MS / 1000
+                ));
+            }
+            return false;
+        }
+        self.paused_ms += more;
+        self.paused_until_ms = self.paused_until_ms.max(until);
+        if more >= 1000 {
+            self.told.push(format!("The site asks for a pause, so nothing is fetched for {} s.", (until - now_ms).div_ceil(1000)));
+        }
+        self.active -= 1;
+        match task.purpose {
+            Purpose::Robots => {}
+            Purpose::Sitemap => self.sitemap_again = Some(task.url.clone()),
+            Purpose::Page => {
+                self.next_at_ms = now_ms.saturating_add(self.delay_ms());
+                self.stops[task.index].put_off += 1;
+                self.again.push_back(task.index);
+            }
+        }
+        true
+    }
+
+    /// Leaves the site alone: what was not fetched yet is an error.
+    fn give_up(&mut self, now_ms: u64) {
+        let mut left: Vec<usize> = std::mem::take(&mut self.again).into();
+        while self.sent < self.stops.len() {
+            left.push(self.take_next());
+        }
+        if left.is_empty() {
+            return;
+        }
+        for &i in &left {
+            self.miss(i, Fault::new("HTTP_ERROR", "not fetched, because the site asks for a longer pause than newscrawler makes"), now_ms);
+        }
+        self.told.push(format!(
+            "The site asks for a longer pause than newscrawler makes ({} s in all), so {} more page(s) were not fetched.",
+            PAUSES_MS / 1000,
+            left.len()
+        ));
+    }
+
+    /// With a search or patterns, an address that they drop does not count towards the limit. What is read
+    /// beyond the point where it would have counted is for the search alone, which has a limit of its own.
+    fn read(&mut self, s: Sitemap, now_ms: u64) {
+        if !s.urls.is_empty() {
+            self.refusals = 0;
+        }
+        let choosy = self.is_choosy();
+        let most = if choosy { SITEMAP_URLS.max(self.listed_cap) } else { usize::MAX };
+        self.cut_short |= s.urls.len() > most;
+        for u in s.urls.into_iter().take(most) {
+            if s.is_index {
+                if self.sitemaps.len() < SITEMAPS_QUEUED {
+                    self.sitemaps.push(u);
+                }
+                continue;
+            }
+            self.seen += 1;
+            if self.listed.len() < self.listed_cap && (!choosy || self.wants(&u)) {
+                self.listed.push(u);
+            }
+        }
+        if self.seen >= self.listed_cap && self.search_until_ms == 0 {
+            self.search_until_ms = now_ms + SEARCH_MS;
+        }
+    }
+
+    fn is_choosy(&self) -> bool {
+        !self.needle.is_empty() || self.scope.has_patterns()
+    }
+
+    fn wants(&self, u: &str) -> bool {
+        if self.kind == Kind::Map { self.link_of(u, &self.needle).is_some() } else { self.scope.allows(u) }
+    }
+
+    /// The address under which a map lists `u`, if it does.
+    fn link_of(&self, u: &str, needle: &str) -> Option<String> {
+        if !self.scope.on_site(u) {
+            return None;
+        }
+        let k = canonical(u);
+        let k = self.page_of(&k);
+        (!k.is_empty() && (needle.is_empty() || k.to_lowercase().contains(needle))).then(|| k.to_owned())
+    }
+
+    /// A redirect is a new page to ask about: in scope, allowed, and not fetched before.
+    fn moved(&mut self, index: usize, to: String, now_ms: u64) {
+        let from = self.stops[index].clone();
+        let bare = without_login(&to);
+        let refused = if from.hops >= HOPS_MAX {
+            Some(format!("more than {HOPS_MAX} redirects"))
+        } else if !self.scope.allows(&bare) {
+            Some(format!("redirects to {}, which is outside this crawl", clip(&bare)))
+        } else if bare != to {
+            Some(format!("redirects to {} with a login in the address, which is not fetched", clip(&bare)))
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return self.miss(index, Fault::new("REDIRECT", why), now_ms);
+        }
+        let k = canonical(&to);
+        // To its own address with a slash, or with a cookie: worth one more try.
+        let key = if k == canonical(&from.url) { format!("redirect {to}") } else { self.visit_key(&k) };
+        if self.visited.insert(key) {
+            if robots_allowed(&self.robots, &robots_target(&to)) {
+                self.find(to, from.depth, from.hops + 1);
+            } else {
+                self.block(to, from.depth);
+            }
+        }
+        // Last, so that whoever reads only the first of these notes asks for this page again.
+        self.lose(index);
+        self.note(Note::Moved { index });
+    }
+
+    /// A page that could not be had. No note says so: the next run asks for it again.
+    fn miss(&mut self, index: usize, f: Fault, now_ms: u64) {
+        self.lose(index);
+        self.errors.push(PageFault { url: self.stops[index].url.clone(), code: f.code, error: f.error, at_ms: now_ms });
+    }
+
+    /// What a map found, each once, with `search` in it, up to the limit.
+    pub fn links(&mut self, search: &str) -> Vec<String> {
+        let needle = search.to_lowercase();
+        let mut out = Vec::new();
+        for u in std::mem::take(&mut self.candidates) {
+            if out.len() >= self.spec.limit {
+                break;
+            }
+            if self.raw.contains(&u) {
+                continue;
+            }
+            if let Some(k) = self.link_of(&u, &needle)
+                && self.visited.insert(self.visit_key(&k))
+            {
+                out.push(k);
+            }
+            self.raw.insert(u);
+        }
+        if self.cut_short && self.is_choosy() && out.len() < self.spec.limit {
+            self.told.push("This site has more sitemaps than newscrawler searches, so some addresses that match may be missing.".into());
+        }
+        out
+    }
+}
+
+/// The URLs in a sitemap or a sitemap index.
+pub fn read_sitemap(xml: &str) -> Sitemap {
+    let mut urls = Vec::new();
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once("<loc>")
+        && let Some((v, after)) = after.split_once("</loc>")
+    {
+        urls.push(xml_text(v.trim().replace("<![CDATA[", "").replace("]]>", "").trim()));
+        rest = after;
+    }
+    Sitemap { urls, is_index: xml.contains("<sitemapindex") }
+}
+
+/// The five entities of XML, and character numbers.
+fn xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let known = after.split_once(';').filter(|(name, _)| name.len() < 10).and_then(|(name, more)| Some((entity(name)?, more)));
+        rest = match known {
+            Some((c, more)) => {
+                out.push(c);
+                more
+            }
+            None => {
+                out.push('&');
+                after
+            }
+        };
+    }
+    out + rest
+}
+
+fn entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => return Some('&'),
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "apos" => return Some('\''),
+        _ => {}
+    }
+    let digits = name.strip_prefix('#')?;
+    let n = match digits.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => digits.parse(),
+    };
+    n.ok().filter(|&n| n > 0).and_then(char::from_u32)
+}
