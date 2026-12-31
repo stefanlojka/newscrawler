@@ -13,6 +13,25 @@ The crawler is [firecrawl-blood](https://github.com/firecrawl/firecrawl-blood) 0
 
 ## Install
 
+Download the program for your system from the [latest release](https://github.com/stefanlojka/newscrawler/releases/latest) and unpack it. For a Mac with an Apple chip, in the terminal:
+
+```sh
+curl -L https://github.com/stefanlojka/newscrawler/releases/latest/download/newscrawler-aarch64-apple-darwin.tar.gz | tar xz
+./newscrawler-aarch64-apple-darwin/newscrawler help
+```
+
+| System | File |
+|---|---|
+| Mac, Apple chip | `newscrawler-aarch64-apple-darwin.tar.gz` |
+| Mac, Intel | `newscrawler-x86_64-apple-darwin.tar.gz` |
+| Linux, x86-64 | `newscrawler-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM | `newscrawler-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows | `newscrawler-x86_64-pc-windows-msvc.zip` |
+
+`SHA256SUMS` has their checksums. The programs are not signed, so macOS refuses one that a browser downloaded. The `curl` command above avoids that.
+
+### From the source
+
 You need [Rust](https://rustup.rs) 1.91 or newer and a C compiler (on macOS: `xcode-select --install`).
 
 ```sh
@@ -35,7 +54,7 @@ newscrawler topic "EU AI Act" --from 2026-11-01 --to 2026-11-30  # what happened
 newscrawler topic Austrian tax changes --last 7d --out taxes.md  # the last 7 days, into a file
 ```
 
-Both print a report in English, as Markdown, with links to the articles. They take one to two minutes. An LLM chooses the news and writes the summaries: [Claude Code](https://claude.com/claude-code), which has to be installed and signed in and counts towards your plan or bill there, or [another one](#the-llm).
+Both print a report in English, as Markdown, with links to the articles. They take about half a minute to a minute. An LLM chooses the news and writes the summaries: [Claude Code](https://claude.com/claude-code), which has to be installed and signed in and counts towards your plan or bill there, or [another one](#the-llm).
 
 | Flag | |
 |---|---|
@@ -50,9 +69,9 @@ Both print a report in English, as Markdown, with links to the articles. They ta
 | `--llm on\|off` | Turns the LLM on or off for this run |
 | `--llm-command COMMAND` | Another LLM for this run; `""` is Claude Code |
 
-- **Sources.** `today` reads the RSS feeds in `~/.config/newscrawler/sources.toml`, which it writes when it first runs. Change the sections and feeds there. `topic` searches the web with Claude Code, those feeds, and [GDELT](https://www.gdeltproject.org), a news archive. GDELT often refuses requests; the report says when it did.
+- **Sources.** `today` reads the RSS feeds in `~/.config/newscrawler/sources.toml`, which it writes when it first runs. Change the sections and feeds there. `topic` searches the web with Claude Code, those feeds, and [GDELT](https://www.gdeltproject.org), a news archive. GDELT often refuses requests or is slow; the report says when its answer is missing.
 - **Links** are those of the articles that were found. An address that Claude writes itself is never one. The summaries are Claude's: follow the links before you rely on them.
-- **"headline only"** stands at articles whose text was not used, because of a paywall, a robots.txt that keeps this program out, or enough others. The BBC is such a site.
+- **"headline only"** stands at articles whose text was not used, because of a paywall, a robots.txt that keeps this program out, a site that did not answer in time, or enough others. The BBC is such a site.
 - **What leaves your machine:** headlines and texts of the articles, and your topic, go to Claude or to the LLM you choose, unless it is off. Your topic, or words for it, also goes to GDELT. Nothing goes to Firecrawl Cloud.
 
 ### The website
@@ -106,6 +125,7 @@ newscrawler scrape https://example.com --format markdown,html,rawHtml,links --in
 
 newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs            # a Markdown file per page
 newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs --resume   # goes on where that one stopped
+newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs --update   # brings that folder up to date
 newscrawler map https://docs.firecrawl.dev --search scrape
 
 newscrawler serve --port 3002      # the Firecrawl v2 API on 127.0.0.1, for its SDKs
@@ -114,6 +134,8 @@ newscrawler mcp                    # the MCP server that `newscrawler init` sets
 
 newscrawler search "rust web crawler"                             # on Firecrawl Cloud
 ```
+
+**`--update`** keeps what it knows of each page in a hidden file in the folder. From the second time on it asks the site only whether a page has changed, and an unchanged one is not sent or converted again. Sites that don't tell versions apart are fetched whole. When a page gets another number, its old file is removed. Files of pages that the site has no more stay. A crawl with other page options, or with another version of newscrawler, starts anew.
 
 `newscrawler help` lists every flag. It exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense. Apart from the program's name, the commands, flags, API and files are the original's, so its [guide](https://github.com/firecrawl/firecrawl-blood/blob/main/GUIDE.md) applies, except for what is listed under [Differences](#differences).
 
@@ -158,10 +180,10 @@ What you may notice:
 - **PDF and Office files can come out differently** in headings, tables and spacing. A line that is alone in a PDF becomes a heading.
 - **Sites see `Newscrawler`**, not `FirecrawlBlood`, and a robots.txt group for `newscrawler` is the one that counts. Without one, groups for Firecrawl's crawlers can still forbid pages, but not allow them.
 - **Error texts of the network** have other words. The codes are the same.
-- **`today` and `topic`** are new.
+- **`today`, `topic` and `crawl --update`** are new.
 - The HTML cleaning and Markdown rules are ported one by one, with their tests.
 
-There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.6.0` at the end of the User-Agent; `--user-agent` changes it.
+There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.7.0` at the end of the User-Agent; `--user-agent` changes it.
 
 ## Tests
 
@@ -170,7 +192,7 @@ cargo test                                               # no network needed
 python3 tests/live/crawl_hostile.py target/release/newscrawler   # and the others in tests/live: the program against sites on this machine
 ```
 
-`tests/live` has the original's scripts, and `news_live.py` for `today` and `topic`, which asks no real site and no Claude. These expectations were changed:
+`tests/live` has the original's scripts, `news_live.py` for `today` and `topic`, which asks no real site and no Claude, and `crawl_update.py` for `--update`. These expectations were changed:
 
 - `headers_hostile` and `cloud_hostile`: the case of header names, which has no meaning in HTTP. `cloud_hostile` also expects `Newscrawler` in the User-Agent.
 - `tls12_hostile`: TLS 1.2 also works without `--tls12`, and a crawl may open a few more connections.

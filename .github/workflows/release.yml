@@ -1,0 +1,81 @@
+name: Release
+
+# `git tag -a v1.2.3 && git push origin v1.2.3` builds the program for each system and publishes it. The
+# tag's message is the text of the release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  AWS_LC_SYS_PREBUILT_NASM: 1
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # The older system, so that the program runs on more of them.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --bin newscrawler --target ${{ matrix.target }}
+      - name: Pack
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name=newscrawler-$TARGET
+          mkdir -p "out/$name"
+          cp -R README.md LICENSE licenses "out/$name/"
+          cd out
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../target/$TARGET/release/newscrawler.exe" "$name/"
+            "./$name/newscrawler.exe" help | head -1
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            cp "../target/$TARGET/release/newscrawler" "$name/"
+            [ "$TARGET" = x86_64-apple-darwin ] || "./$name/newscrawler" help | head -1
+            tar czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: newscrawler-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum newscrawler-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag --title "newscrawler ${GITHUB_REF_NAME#v}" newscrawler-* SHA256SUMS
