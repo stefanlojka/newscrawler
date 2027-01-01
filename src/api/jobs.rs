@@ -36,6 +36,8 @@ struct Job {
     /// When it ended or was last asked about: it is dropped `ttl_ms` later.
     touched_ms: u64,
     warnings: Vec<String>,
+    /// When somebody will ask what it wants next, if it waits.
+    wakes_ms: Option<u64>,
 }
 
 pub struct Jobs {
@@ -77,6 +79,19 @@ fn fault_fields(e: &PageFault) -> Fields {
 
 fn list_of(items: &[String]) -> String {
     format!("[{}]", items.join(","))
+}
+
+/// What a crawl had to tell, without the middle when that is long: a site that refuses again and again
+/// gives many lines, and the last ones say how things are.
+pub(super) fn told(all: &[String]) -> Vec<String> {
+    const FIRST: usize = 3;
+    const LAST: usize = 2;
+    if all.len() <= FIRST + LAST + 1 {
+        return all.to_vec();
+    }
+    let left_out = all.len() - FIRST - LAST;
+    let middle = format!("({left_out} more like these.)");
+    all[..FIRST].iter().cloned().chain([middle]).chain(all[all.len() - LAST..].iter().cloned()).collect()
 }
 
 /// Maximum jobs kept in memory at once. Finished jobs are evicted oldest-first when full.
@@ -123,7 +138,19 @@ impl Jobs {
                     o.text("warning", &warnings.join(" "));
                 }
                 let state = State::Scraping;
-                self.jobs.push(Job { id: id.clone(), crawl, path, target, state, docs: vec![], held: 0, created_ms: now_ms, touched_ms: now_ms, warnings });
+                self.jobs.push(Job {
+                    id: id.clone(),
+                    crawl,
+                    path,
+                    target,
+                    state,
+                    docs: vec![],
+                    held: 0,
+                    created_ms: now_ms,
+                    touched_ms: now_ms,
+                    warnings,
+                    wakes_ms: None,
+                });
                 return (Reply::ok(&o), Some(id));
             }
             JobCall::Status { id, path, host, skip, limit } => self.status(&id, &path, &host, skip, limit, now_ms),
@@ -165,7 +192,7 @@ impl Jobs {
         o.text("expiresAt", &time_text(now_ms.saturating_add(ttl)));
         o.raw("errors", &list_of(&job.crawl.errors.iter().map(|e| fault_fields(e).object()).collect::<Vec<_>>()));
         let mut notes = job.warnings.clone();
-        notes.extend(job.crawl.told.iter().cloned());
+        notes.extend(told(&job.crawl.told));
         if !job.crawl.blocked.is_empty() && n == 0 && job.state == State::Completed {
             notes.push("The site's robots.txt does not allow this crawl, so there are no pages. ignoreRobotsTxt crawls it anyway.".into());
         }
@@ -269,6 +296,22 @@ impl Jobs {
             self.make_room(id, now_ms);
         }
         true
+    }
+
+    /// Whether the host is to come back to job `id` at `at_ms`, where it waits. It need not when it comes
+    /// before that anyway.
+    pub fn wakes(&mut self, id: &str, at_ms: u64, now_ms: u64) -> bool {
+        let Some(job) = self.find(id) else { return false };
+        if job.wakes_ms.is_some_and(|w| now_ms < w && w <= at_ms) {
+            return false;
+        }
+        job.wakes_ms = Some(at_ms);
+        true
+    }
+
+    /// Whether `task` is fetched again, and `got` is not for `landed`: `Crawl::once_more` of job `id`.
+    pub fn once_more(&mut self, id: &str, task: &Task, got: &Landed, now_ms: u64) -> bool {
+        self.find(id).is_some_and(|j| j.crawl.once_more(task, got, now_ms))
     }
 
     /// The site put `task` off for `wait_ms`: `Crawl::put_off` of job `id`.

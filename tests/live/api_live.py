@@ -101,6 +101,17 @@ try:
     check("serve: a batch says what became of every URL", a.get("invalidURLs") == ["nonsense://"] and d["status"] == "completed" and sorted((x["metadata"]["sourceURL"], x["metadata"]["statusCode"]) for x in d["data"]) == [(tree.url + "/docs/a", 200), (tree.url + "/gone", 404)] and [x["url"] for x in e["errors"]] == ["http://127.0.0.1:1/"], (a, str(d)[:300], e))
     ids = [ask("POST", "/v2/crawl", {"url": tree.url + "/", "limit": 5})[1].get("id") for _ in range(60)]; done = [finish(f"/v2/crawl/{i}")[1] for i in ids]; check("serve: 60 crawls at once", len(set(ids)) == 60 and all(d["status"] == "completed" and len(d["data"]) == 5 for d in done), [str(d)[:100] for d in done if d.get("status") != "completed"][:3])
     s = Site(slow); st, a = ask("POST", "/v2/crawl", {"url": s.url + "/slow", "delay": 5}); time.sleep(0.2); st, act = ask("GET", "/v2/crawl/active"); st1, c = ask("DELETE", f"/v2/crawl/{a['id']}"); st2, d = ask("GET", f"/v2/crawl/{a['id']}"); st3, again = ask("DELETE", f"/v2/crawl/{a['id']}"); n = len(s.log); time.sleep(1); check("serve: a crawl that is stopped stays stopped", a["id"] in str(act) and st1 == 200 and d["status"] == "cancelled" and len(s.log) == n and (st3, again.get("status")) == (200, "cancelled"), (act, c, d, st3, again))
+    def limited(each_s, n):
+        has, last, lock = [float(each_s)], [time.time()], threading.Lock()
+        def page(p):
+            with lock:
+                t = time.time(); has[0] = min(each_s, has[0] + (t - last[0]) * each_s); last[0] = t
+                if has[0] < 1: return 429, {}, "too many"
+                has[0] -= 1
+            time.sleep(0.05); return "<main><h1>Page</h1>" + ("".join(f'<a href="/p{i}">x</a>' for i in range(1, n)) if p == "/" else f"<p>{p}</p>") + "</main>"
+        return Site(page)
+    s = limited(10, 100); st, a = ask("POST", "/v2/crawl", {"url": s.url + "/", "limit": 100}); st, d = finish(f"/v2/crawl/{a['id']}", 60); got = len(s.paths())
+    check("serve: a crawl gives way to a site that says too many requests, and loses no page", d["status"] == "completed" and d["completed"] == 100 and d["errors"] == [] and got < 150 and "pages a minute" in d.get("warning", "") and len(d["warning"]) < 900, (d["status"], d["completed"], d["errors"][:2], got, d.get("warning")))
     s = Site(lambda p: "<main>" + "".join(f'<a href="/{i}">x</a>' for i in range(3)) + "</main>"); t = time.time(); st, a = ask("POST", "/v2/crawl", {"url": s.url + "/", "delay": 0.3}); st, d = finish(f"/v2/crawl/{a['id']}"); check("serve: a crawl with a delay", len(d["data"]) == 4 and min(gaps(s)) >= 0.29, (gaps(s), str(d)[:200]))
     s = Site(slow); st, d = ask("POST", "/v2/scrape", {"url": s.url + "/slow", "timeout": 200, "waitFor": 0}); check("serve: a page that takes too long", (st, d.get("code")) == (408, "SCRAPE_TIMEOUT"), (st, d))
     st, d = ask("POST", "/v2/scrape", {"url": s.url + "/x", "waitFor": 10, "mobile": True, "actions": [{"type": "wait", "milliseconds": 1}], "formats": ["markdown", {"type": "json", "prompt": "x"}, "summary"]}); w = d.get("data", {}).get("warning", ""); check("serve: what it cannot do is said", st == 200 and all(x in w for x in ("waitFor", "mobile", "actions", "json", "summary")), d)

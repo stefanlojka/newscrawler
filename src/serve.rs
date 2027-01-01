@@ -110,10 +110,14 @@ impl Desk {
     /// Starts what job `id` wants done, and comes back to it when its crawl delay or a pause is over.
     fn pump(self: &Arc<Self>, id: &str) {
         loop {
-            let step = self.jobs().next(id, self.now_ms());
+            let now = self.now_ms();
+            let step = self.jobs().next(id, now);
             match step {
                 Step::Fetch(task) => _ = tokio::spawn(self.clone().errand(id.to_owned(), task)),
                 Step::Wait { ms } => {
+                    if !self.jobs().wakes(id, now + ms, now) {
+                        return;
+                    }
                     let (desk, id) = (self.clone(), id.to_owned());
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -137,7 +141,9 @@ impl Desk {
             };
             let b = run_task(&self.tools, &task, &spec, false).await;
             guard.task = None;
-            if b.pause_ms == 0 || !self.jobs().put_off(&id, &task, b.pause_ms, self.now_ms()) {
+            let now = self.now_ms();
+            let later = if b.pause_ms > 0 { self.jobs().put_off(&id, &task, b.pause_ms, now) } else { self.jobs().once_more(&id, &task, &b.landed, now) };
+            if !later {
                 let json = b.page.map(|l| document_json(&task.url, &spec, &l.got)).unwrap_or_default();
                 self.jobs().landed(&id, &task, b.landed, json, self.now_ms());
             }

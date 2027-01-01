@@ -437,7 +437,8 @@ fn read_crawl(c: &Config, r: &Request, v: &Object) -> Read<Call> {
         delay_ms: delay_ms(v)?,
         page,
     };
-    let crawl = Box::new(Crawl::new(spec)?);
+    let mut crawl = Box::new(Crawl::new(spec)?);
+    crawl.give_way();
     let target = crawl.start().to_owned();
     Ok(Call::Job(JobCall::Start { crawl, path: "/v2/crawl".into(), host: r.host.clone(), target, invalid: vec![], warnings }))
 }

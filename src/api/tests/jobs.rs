@@ -166,3 +166,18 @@ fn failed_job_from_memory_limit_refreshes_expiry_timestamp() {
     finish(&mut j, &id, &doc, 900);
     assert_eq!(get(&mut j, &format!("/v2/batch/scrape/{id}"), 1500).status, 200);
 }
+
+#[test]
+fn a_waiting_job_has_one_alarm_and_says_no_more_than_needed() {
+    let mut j = jobs();
+    let id = start(&mut j, 1);
+    assert!(j.wakes(&id, 1000, 0));
+    // It comes back before that anyway.
+    assert!(!j.wakes(&id, 1000, 10) && !j.wakes(&id, 5000, 999));
+    assert!(j.wakes(&id, 500, 10), "sooner than planned");
+    assert!(j.wakes(&id, 2000, 500), "the last one has rung");
+    assert!(!j.wakes("nobody", 1, 0));
+    let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+    assert_eq!(super::super::jobs::told(&lines(6)), lines(6));
+    assert_eq!(super::super::jobs::told(&lines(9)), ["0", "1", "2", "(4 more like these.)", "7", "8"]);
+}

@@ -560,6 +560,7 @@ impl Crawl {
     /// `once_more` about each page that comes.
     pub fn find_pace(&mut self) {
         self.pace = Some(Pace::default());
+        self.fixed = false;
     }
 
     /// Keeps to the number of pages at once that was asked for, unless the site says that there are too many
