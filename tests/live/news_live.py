@@ -126,6 +126,8 @@ r = many("number"); found = places(r.stdout, "All of the day.", *(f"### Written 
 check("today: many stories are summed up in several requests, and stay in their order", r.returncode == 0 and found == sorted(found) and found[0] > 0, r.stdout + r.stderr)
 given = [c for c in r.calls[1:] if c["wants"] == ["stories"]]
 check("today: each story is summed up once, and the overview knows all", len(given) == 3 and sorted(sum((c["given"].count(f"BODY-OF-s{i} ") for c in given), 0) for i in range(10)) == [1] * 10 and [all(f"BODY-OF-s{i} " in c["given"] for i in range(10)) for c in r.calls if c["wants"] == ["overview"]] == [True], [(c["wants"], len(c["given"])) for c in r.calls])
+brief = [len(c["given"]) for c in r.calls if c["wants"] == ["overview"]]
+check("today: the overview gets only how the articles begin", 0 < sum(brief) < sum(len(c["given"]) for c in given) / 2, (brief, [len(c["given"]) for c in given]))
 r = many("number no-second")
 check("today: summaries that fail are named, and the others stand", r.returncode == 0 and "Some summaries could not be written" in r.stdout and "### Written 1\n" in r.stdout and "### Written 10\n" in r.stdout and "### Chosen 5\n\nA teaser." in r.stdout and "Overloaded" in r.stderr, r.stdout + r.stderr)
 r = many("number no-overview")

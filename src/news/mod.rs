@@ -155,6 +155,10 @@ struct Story {
 const STORIES_USUAL: u64 = 5;
 const READ_PER_STORY: usize = 3;
 const LINKS_PER_STORY: usize = 6;
+/// How much of a story's other articles the LLM gets, after the first in full: they mostly repeat it.
+const OTHERS_MAX: usize = 2500;
+/// How much of its first article is enough for the overview of the day.
+const BRIEF_MAX: usize = 400;
 /// The most headlines sent to the LLM in `today`, so large feeds or long `--last` stay within context limits.
 const TODAY_HEADLINES_MAX: usize = 800;
 
@@ -192,9 +196,9 @@ struct Written {
 const STORIES_PER_ASK: usize = 4;
 const ASKS_MAX: usize = 6;
 
-/// Has `count` stories summed up. `material` has what is known of some of them, with so many bytes of each
-/// article. An LLM writes one word after another, so several requests at once are done sooner than one.
-async fn summarise(writer: &Writer, count: usize, material: impl Fn(Range<usize>, usize) -> String) -> Result<Written, String> {
+/// Has `count` stories summed up. `material` has what is known of some of them, or only how each begins.
+/// An LLM writes one word after another, so several requests at once are done sooner than one.
+async fn summarise(writer: &Writer, count: usize, material: impl Fn(Range<usize>, bool) -> String) -> Result<Written, String> {
     const STORIES: &str =
         "You write a daily news overview. For each numbered story, write a headline and a summary of 2 to 4 sentences: what happened, and why it matters.";
     const OVERVIEW: &str = "overview of the day in 2 to 4 sentences.";
@@ -204,16 +208,15 @@ async fn summarise(writer: &Writer, count: usize, material: impl Fn(Range<usize>
 
     if count <= STORIES_PER_ASK || !writer.takes_several() {
         let task = format!("{STORIES} Also write an {OVERVIEW} {FACTS} {UNTRUSTED}");
-        let v = writer.ask(&task, &material(0..count, usize::MAX), &object(json!({"overview": words(), "stories": stories()}))).await?;
+        let v = writer.ask(&task, &material(0..count, false), &object(json!({"overview": words(), "stories": stories()}))).await?;
         return Ok(Written { overview: text(&v, "overview").into(), stories: stories_of(&v), partly: false });
     }
     let asks = count.div_ceil(STORIES_PER_ASK).min(ASKS_MAX);
     let some = (0..asks).map(|k| {
-        let given = material(count * k / asks..count * (k + 1) / asks, usize::MAX);
+        let given = material(count * k / asks..count * (k + 1) / asks, false);
         async move { writer.ask(&format!("{STORIES} {FACTS} {UNTRUSTED}"), &given, &object(json!({"stories": stories()}))).await }
     });
-    // How an article begins is enough for this.
-    let given = material(0..count, 1000);
+    let given = material(0..count, true);
     let task = format!("You write a daily news overview. From the numbered stories, write an {OVERVIEW} {FACTS} {UNTRUSTED}");
     let schema = object(json!({"overview": words()}));
     let (overview, some) = tokio::join!(writer.ask(&task, &given, &schema), futures_util::future::join_all(some));
@@ -305,12 +308,20 @@ put each event into one section only, the one it fits best. Start with the most 
         s.articles.iter().filter(|&&i| texts[i].is_some()).skip(READ_PER_STORY).copied().collect::<Vec<_>>().into_iter().for_each(|i| texts[i] = None);
     }
     eprintln!("Summarising {} stories...", stories.len());
-    let material = |places: Range<usize>, text_max: usize| {
+    let material = |places: Range<usize>, brief: bool| {
         let mut m = format!("Today is {}.\n\n", long_date(now, &tz));
         for (k, s) in stories.iter().enumerate().take(places.end).skip(places.start) {
             let _ = write!(m, "##### Story {}: {}\n\n", k + 1, s.headline);
-            for &i in &s.articles {
-                m += &full(i + 1, &all[i], texts[i].as_deref().map(|t| cut(t, text_max)).as_deref(), &tz);
+            let first = s.articles.iter().copied().find(|&i| texts[i].is_some()).unwrap_or(s.articles[0]);
+            for &i in s.articles.iter().filter(|&&i| !brief || i == first) {
+                let most = if brief {
+                    BRIEF_MAX
+                } else if i == first {
+                    usize::MAX
+                } else {
+                    OTHERS_MAX
+                };
+                m += &full(i + 1, &all[i], texts[i].as_deref().map(|t| cut(t, most)).as_deref(), &tz);
             }
         }
         m
