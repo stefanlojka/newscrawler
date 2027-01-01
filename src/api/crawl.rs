@@ -239,6 +239,8 @@ pub struct Crawl {
     spec: CrawlSpec,
     /// Finds out how many pages to fetch at once, unless the caller says it.
     pace: Option<Pace>,
+    /// Whether its width was asked for, and not found out.
+    fixed: bool,
     scope: Scope,
     robots: Robots,
     /// Per-origin robots.txt cache for subdomains and external hosts when robots.txt is obeyed.
@@ -352,6 +354,7 @@ impl Crawl {
             kind,
             spec,
             pace: None,
+            fixed: false,
             scope,
             robots: Robots::default(),
             other_robots: HashMap::new(),
@@ -559,8 +562,15 @@ impl Crawl {
         self.pace = Some(Pace::default());
     }
 
+    /// Keeps to the number of pages at once that was asked for, unless the site says that there are too many
+    /// requests. The host asks `once_more` here too.
+    pub fn give_way(&mut self) {
+        self.pace = Some(Pace::up_to(self.spec.concurrency));
+        self.fixed = true;
+    }
+
     /// Whether a page is fetched again, because it may have failed only for too many at once. If so, there
-    /// is no need for `landed`. It is never so when the caller has set the pace.
+    /// is no need for `landed`. It is never so without a pace.
     pub fn once_more(&mut self, task: &Task, got: &Landed, now_ms: u64) -> bool {
         let was = (self.width(), self.a_minute());
         let (Some(pace), Landed::Failed(f), Purpose::Page) = (&mut self.pace, got, task.purpose) else { return false };
@@ -987,7 +997,7 @@ impl Crawl {
             return Step::Busy;
         }
         self.stage = Stage::Done;
-        if let Some(p) = self.pace.as_ref().filter(|_| self.delay_ms() == 0) {
+        if let Some(p) = self.pace.as_ref().filter(|_| !self.fixed && self.delay_ms() == 0) {
             self.told.push(format!("Up to {} pages were fetched at once.", p.peak()));
         }
         Step::Done

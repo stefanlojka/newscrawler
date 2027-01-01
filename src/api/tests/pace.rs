@@ -34,7 +34,9 @@ struct Ran {
 fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     let mut c = Crawl::new(CrawlSpec { url: "https://e.com/".into(), limit: PAGES, concurrency: fixed.unwrap_or(8), ..CrawlSpec::default() }).unwrap();
     if fixed.is_none() {
-        c.find_pace();
+        c.find_pace()
+    } else {
+        c.give_way()
     }
     let all: Vec<String> = (1..PAGES).map(|i| format!("https://e.com/{i}")).collect();
     // What is on its way, when it comes, and whether the site refuses it.
@@ -142,8 +144,23 @@ fn a_site_that_refuses_gets_fewer_and_no_page_is_lost() {
 fn a_crawl_delay_and_a_number_are_kept() {
     let r = crawl(&ROOMY, None, "User-agent: *\nCrawl-delay: 1\n");
     assert!(r.peak == 1 && r.ms >= (PAGES as u64 - 1) * 1000 && r.told.is_empty(), "{:?}", r.told);
-    let r = crawl(&Model { most: 4, no: "HTTP 429", ..ROOMY }, Some(8), "");
-    assert!(r.peak == 8 && r.asked == PAGES && r.failed > 0 && r.told.is_empty());
+    for n in [1, 3, 8, 20, 64] {
+        let r = crawl(&ROOMY, Some(n), "");
+        assert!(r.peak == n && r.asked == PAGES && r.failed == 0 && r.told.is_empty(), "{n}: {}, {:?}", r.peak, r.told);
+    }
+}
+
+#[test]
+fn a_number_is_not_kept_when_the_site_says_that_it_is_too_much() {
+    for n in [2, 8, 16, 64] {
+        let r = crawl(&Model { most: n / 2, no: "HTTP 429", ..ROOMY }, Some(n), "");
+        assert!(r.peak == n && r.failed == 0 && r.asked < PAGES + 150, "{n}: {} failed, {} requests, {:?}", r.failed, r.asked, r.told);
+    }
+    // What may be a fault of the page or of the network is no such word.
+    for no in ["HTTP 503", "The connection was reset."] {
+        let r = crawl(&Model { most: 4, no, ..ROOMY }, Some(8), "");
+        assert!(r.asked == PAGES && r.failed > 0 && r.told.is_empty(), "{no}: {:?}", r.told);
+    }
 }
 
 #[test]
@@ -196,11 +213,16 @@ fn a_site_that_counts_pages_in_a_time_gets_about_what_it_allows() {
     for allows in [(20, 4000), (100, 10_000), (300, 60_000), (40, 1000), (60, 60_000), (600, 60_000)] {
         // Some refuse everything for a while once it was too much. Nobody can know how long.
         for (at_start, blocks_ms, most) in [(false, 0, 1.1), (true, 0, 1.6), (true, 10_000, 2.0), (true, 30_000, 2.5), (false, 14_000, 2.0)] {
-            let r = crawl(&Model { no: "HTTP 429", allows, at_start, blocks_ms, ..ROOMY }, None, "");
-            let best = (PAGES - allows.0) as f64 * allows.1 as f64 / allows.0 as f64;
-            let what = format!("{allows:?} {at_start} {blocks_ms}: {} failed, {} requests, {} ms, at best {best}", r.failed, r.asked, r.ms);
-            assert!(r.failed == 0 && r.asked < PAGES + 130 && (r.ms as f64) < best * most, "{what}");
-            assert!(r.told.iter().any(|l| l.contains("pages a minute")), "{:?}", r.told);
+            for at_once in [None, Some(8), Some(2)] {
+                let r = crawl(&Model { no: "HTTP 429", allows, at_start, blocks_ms, ..ROOMY }, at_once, "");
+                let best = (PAGES - allows.0) as f64 * allows.1 as f64 / allows.0 as f64;
+                let best = best.max(at_once.map_or(0.0, |n| PAGES as f64 * 200.0 / n as f64));
+                // With a number it has less room to make up for a pause.
+                let most = if at_once.is_some() { most + 2.0 } else { most };
+                let what = format!("{at_once:?} {allows:?} {at_start} {blocks_ms}: {} failed, {} requests, {} ms, at best {best}", r.failed, r.asked, r.ms);
+                assert!(r.failed == 0 && r.asked < PAGES + 130 && (r.ms as f64) < best * most, "{what}");
+                assert!(at_once.is_some() || r.told.iter().any(|l| l.contains("pages a minute")), "{:?}", r.told);
+            }
         }
     }
 }

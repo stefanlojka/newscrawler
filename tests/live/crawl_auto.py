@@ -59,9 +59,12 @@ def few():
 def counts():
     s = Site(allows=40); p, t, n = crawl(s, AUTO)
     check("a site that allows 40 pages a second gets about that, and no page is lost", n == PAGES and "pages a minute" in p.stderr and s.asked < PAGES + 60 and t < 20, (n, s.asked, round(t, 1), p.stderr[-700:]))
+def given():
+    s = Site(allows=30); p, t, n = crawl(s, []); check("the usual 8 at once give way too, and no page is lost", n == PAGES and s.peak <= 8 and "pages a minute" in p.stderr and s.asked < PAGES + 60 and t < 30, (n, s.peak, s.asked, round(t, 1), p.stderr[-700:]))
+    s = Site(most=12); p, _, n = crawl(s, ["--concurrency", "20"]); check("and so does a number", n == PAGES and "can't take" in p.stderr and s.asked < PAGES + 60, (n, s.peak, s.asked, p.stderr[-700:]))
 # They mostly wait, so they can do that side by side.
 with concurrent.futures.ThreadPoolExecutor(3) as pool:
-    for f in [pool.submit(*j) for j in ((refuses, 429, "429"), (refuses, 503, "503"), (refuses, 0, "a closed connection"), (limited,), (few,), (counts,))]: f.result()
+    for f in [pool.submit(*j) for j in ((refuses, 429, "429"), (refuses, 503, "503"), (refuses, 0, "a closed connection"), (limited,), (few,), (counts,), (given,))]: f.result()
 p = run("scrape", roomy.url, *AUTO)
 check("scrape wants a number", p.returncode != 0 and "auto is for crawl" in p.stderr, p.stderr[-300:])
 print(f"{sum(results)}/{len(results)} passed")

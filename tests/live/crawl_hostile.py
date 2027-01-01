@@ -103,7 +103,7 @@ def pauses():
     s = limited(1, "3600"); t = time.time(); r = crawl(s, "--limit", "500"); j = json.loads(r.stdout)
     check("a pause that is too long ends the crawl instead of asking for every page", j["total"] == 1 and len(j["errors"]) == 200 and len(s.log) < 25 and time.time() - t < 10 and "longer pause" in r.stderr, (j["total"], len(j["errors"]), len(s.log), r.stderr))
     s = limited(0, "0"); t = time.time(); r = crawl(s, timeout=60); j = json.loads(r.stdout)
-    check("a site that is never ready is given up", r.returncode == 0 and len(j["errors"]) == 1 and len(s.log) < 12, (r.returncode, r.stdout[:200], len(s.log)))
+    check("a site that is never ready is given up", r.returncode == 0 and len(j["errors"]) == 1 and len(s.log) < 15, (r.returncode, r.stdout[:200], len(s.log)))
 def put_off():
     asked = []
     def pages(p):

@@ -84,6 +84,8 @@ pub enum Strain {
 
 #[derive(Debug)]
 pub struct Pace {
+    /// Where it began. It goes below only when the site refuses.
+    start: usize,
     width: usize,
     most: usize,
     peak: usize,
@@ -117,6 +119,7 @@ pub struct Pace {
 impl Default for Pace {
     fn default() -> Self {
         Pace {
+            start: PACE_START,
             width: PACE_START,
             most: PACE_MOST,
             peak: PACE_START,
@@ -140,6 +143,12 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// One that the user has set: `width` at once, and fewer only when the site says that there are too many
+    /// requests.
+    pub fn up_to(width: usize) -> Pace {
+        Pace { start: width, width, most: width, peak: width, ..Pace::default() }
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -207,10 +216,10 @@ impl Pace {
         let speed = self.width as f64 / usual as f64;
         self.took.clear();
         self.proved = self.proved.max(self.width);
-        if self.width < PACE_START.min(self.most) {
+        if self.width < self.start.min(self.most) {
             return self.go(self.width + 1);
         }
-        if self.width < PACE_START {
+        if self.width < self.start {
             self.calm += 1;
             if self.calm >= self.calm_wanted {
                 self.calm = 0;
@@ -222,8 +231,8 @@ impl Pace {
         if let Some(settled) = self.settled {
             self.failed.clear();
             // The site has become slower, with these pages or with other visitors.
-            if self.width > PACE_START && usual > settled.saturating_mul(2) {
-                self.go((self.width * 2 / 3).max(PACE_START));
+            if self.width > self.start && usual > settled.saturating_mul(2) {
+                self.go((self.width * 2 / 3).max(self.start));
             }
             return;
         }
@@ -249,7 +258,7 @@ impl Pace {
             self.refused(b, now_ms);
             return true;
         }
-        let wide = b.width > PACE_START;
+        let wide = b.width > self.start;
         if self.width < b.width {
             // It is one of those for which the width went down already.
             return wide;
@@ -270,9 +279,9 @@ impl Pace {
     /// The site can't take this width.
     fn narrow(&mut self, from: usize) {
         let width = (from / 2).max(1);
-        let wide = from > PACE_START;
+        let wide = from > self.start;
         // It does not try again what the site has refused.
-        self.most = self.most.min(if wide { width.max(PACE_START) } else { from - 1 }).max(1);
+        self.most = self.most.min(if wide { width.max(self.start) } else { from - 1 }).max(1);
         if !wide {
             self.calm = 0;
             self.calm_wanted *= 2;
@@ -307,7 +316,7 @@ impl Pace {
         } else if b.width > self.proved && self.width > 1 {
             self.narrow(b.width);
         } else {
-            let width = self.proved.max(PACE_START);
+            let width = self.proved.max(self.start);
             self.before = None;
             self.settled = None;
             if let Some(per_s) = allowed {
@@ -315,8 +324,8 @@ impl Pace {
                 self.most = width;
                 self.go(width);
             } else {
-                self.most = PACE_START;
-                self.go(PACE_START);
+                self.most = self.start;
+                self.go(self.start);
             }
         }
     }

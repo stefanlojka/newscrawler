@@ -207,7 +207,9 @@ async fn cmd_crawl(a: &Args, tools: &Tools) -> u8 {
         _ => return 1,
     };
     if a.auto {
-        crawl.find_pace();
+        crawl.find_pace()
+    } else {
+        crawl.give_way()
     }
     let started = Instant::now();
     let secs = || format!("{:.2}", started.elapsed().as_secs_f64());
