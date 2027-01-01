@@ -9,12 +9,14 @@ pub const PACE_START: usize = 8;
 pub const PACE_MOST: usize = 32;
 /// The fewest pages that say how fast a site is.
 const SAMPLE: usize = 8;
+/// After so many samples without a refusal, a site that refused even the start gets one page more again.
+const CALM: usize = 4;
 
 /// A page on its way.
 #[derive(Clone, Copy, Debug)]
 struct Began {
     at_ms: u64,
-    /// Which width it was, by number, and how wide.
+    /// Which width it was, by number, and the widest since: a page may be tried again on its way.
     turn: usize,
     width: usize,
     /// Whether as many were on their way as may be. If not, the time it takes says nothing about the width.
@@ -44,12 +46,27 @@ pub struct Pace {
     before: Option<(usize, f64)>,
     /// The usual time of a page once the width is found.
     settled: Option<u64>,
+    /// Samples since the site last refused, and how many it takes to go on.
+    calm: usize,
+    calm_wanted: usize,
     out: HashMap<usize, Began>,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { width: PACE_START, most: PACE_MOST, peak: PACE_START, turn: 0, took: vec![], failed: 0, before: None, settled: None, out: HashMap::new() }
+        Pace {
+            width: PACE_START,
+            most: PACE_MOST,
+            peak: PACE_START,
+            turn: 0,
+            took: vec![],
+            failed: 0,
+            before: None,
+            settled: None,
+            calm: 0,
+            calm_wanted: CALM,
+            out: HashMap::new(),
+        }
     }
 }
 
@@ -66,6 +83,7 @@ impl Pace {
     fn go(&mut self, width: usize) {
         self.width = width;
         self.peak = self.peak.max(width);
+        self.out.values_mut().for_each(|b| b.width = b.width.max(width));
         self.turn += 1;
         self.took.clear();
     }
@@ -79,15 +97,24 @@ impl Pace {
     pub fn came(&mut self, page: usize, now_ms: u64) {
         let Some(b) = self.out.remove(&page).filter(|b| b.full && b.turn == self.turn) else { return };
         self.took.push(now_ms.saturating_sub(b.at_ms).max(1));
-        if self.took.len() < SAMPLE.max(self.width / 2) {
+        if self.took.len() < SAMPLE.max(self.width) {
             return;
         }
-        self.took.sort_unstable();
-        let usual = self.took[self.took.len() / 2];
+        // The mean of a whole round, because the first that come are the fastest.
+        let usual = (self.took.iter().sum::<u64>() / self.took.len() as u64).max(1);
         let speed = self.width as f64 / usual as f64;
         self.took.clear();
         if self.width < PACE_START.min(self.most) {
             return self.go(self.width + 1);
+        }
+        if self.width < PACE_START {
+            self.calm += 1;
+            if self.calm >= self.calm_wanted {
+                self.calm = 0;
+                self.most += 1;
+                self.go(self.most);
+            }
+            return;
         }
         if let Some(settled) = self.settled {
             self.failed = 0;
@@ -131,6 +158,10 @@ impl Pace {
             let width = (b.width / 2).max(1);
             // It does not try again what the site has refused.
             self.most = self.most.min(if wide { width.max(PACE_START) } else { b.width - 1 }).max(1);
+            if !wide {
+                self.calm = 0;
+                self.calm_wanted *= 2;
+            }
             self.before = None;
             self.settled = None;
             self.failed = 0;

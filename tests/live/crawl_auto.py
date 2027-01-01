@@ -43,7 +43,8 @@ small = Site(cores=8); p, _, n = crawl(small, AUTO)
 check("a site that gets no faster is not pushed", n == PAGES and small.peak <= 16 and small.asked == PAGES, (n, small.peak, small.asked))
 for no, what in ((429, "429"), (503, "503"), (0, "a closed connection")):
     s = Site(most=12, no=no); p, _, n = crawl(s, AUTO)
-    check(f"a site that refuses with {what} gets fewer, and no page is lost", n == PAGES and "can't take" in p.stderr and s.asked < PAGES + 60, (n, s.asked, p.stderr[-400:]))
+    # A connection that breaks is tried twice each time.
+    check(f"a site that refuses with {what} gets fewer, and no page is lost", n == PAGES and "can't take" in p.stderr and s.asked < PAGES + (60 if no else 150), (n, s.asked, p.stderr[-400:]))
 s = Site(most=4); p, _, n = crawl(s, AUTO)
 check("also when 8 are too many", n == PAGES and s.asked < PAGES + 60, (n, s.asked, p.stderr[-600:]))
 p = run("scrape", roomy.url, *AUTO)

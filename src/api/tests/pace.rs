@@ -1,3 +1,4 @@
+use super::super::pace::{Pace, Strain};
 use super::*;
 
 const PAGES: usize = 1500;
@@ -10,6 +11,8 @@ struct Model {
     no: &'static str,
     /// How long it takes until a refusal is known.
     late: u64,
+    /// Until when it refuses everything, from the 200th page on.
+    sulks_ms: u64,
 }
 
 struct Ran {
@@ -31,14 +34,17 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     let mut out: Vec<(u64, Task, bool)> = vec![];
     let mut free = vec![0u64; m.cores];
     let mut told = vec![];
-    let (mut now, mut peak, mut asked) = (0, 0, 0);
+    let (mut now, mut peak, mut asked, mut sulks) = (0, 0, 0, 0);
     loop {
         let step = c.next(now);
         told.append(&mut c.told);
         let until = match step {
             Step::Fetch(t) => {
-                let over = t.purpose == Purpose::Page && out.len() >= m.most;
                 asked += usize::from(t.purpose == Purpose::Page);
+                if asked == 200 {
+                    sulks = now + m.sulks_ms;
+                }
+                let over = t.purpose == Purpose::Page && (out.len() >= m.most || now < sulks);
                 let at = if over {
                     now + m.late
                 } else {
@@ -74,7 +80,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     }
 }
 
-const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5 };
+const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0 };
 
 #[test]
 fn a_site_that_keeps_up_gets_more_at_once() {
@@ -114,4 +120,27 @@ fn a_crawl_delay_and_a_number_are_kept() {
     assert!(r.peak == 1 && r.ms >= (PAGES as u64 - 1) * 1000 && r.told.is_empty(), "{:?}", r.told);
     let r = crawl(&Model { most: 4, no: "HTTP 429", ..ROOMY }, Some(8), "");
     assert!(r.peak == 8 && r.asked == PAGES && r.failed > 0 && r.told.is_empty());
+}
+
+#[test]
+fn a_site_that_refused_everything_for_a_while_is_not_left_at_one_page_for_good() {
+    let r = crawl(&Model { no: "HTTP 429", sulks_ms: 8000, ..ROOMY }, None, "");
+    let one_by_one = PAGES as u64 * ROOMY.ms;
+    assert!(r.failed == 0 && r.ms * 3 < one_by_one, "{} failed, {} ms, {:?}", r.failed, r.ms, r.told);
+}
+
+#[test]
+fn a_page_that_was_on_its_way_when_the_width_went_up_is_not_lost() {
+    let mut p = Pace::default();
+    (1..=8).for_each(|i| p.began(i, i, 0));
+    // Page 1 takes long. The others bring the width up.
+    for i in 9..40 {
+        p.came(i - 1, 200);
+        p.began(i, 8, 200);
+        if p.width() > 8 {
+            break;
+        }
+    }
+    assert_eq!(p.width(), 16);
+    assert!(p.strained(1, Strain::Failing));
 }
