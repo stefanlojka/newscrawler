@@ -39,6 +39,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         elif path.path == "/world.xml": text, kind = feed(item("/a/quake", "Quake hits the coast", 2), item("/secret/quake", "Quake: what we know", 3, "Only a teaser of the secret one."), item("/a/old", "Old news of last week", 200)), "application/xml"
         elif path.path == "/tech.xml": text, kind = feed(item("/a/chip", "New chip law passed", 5)), "application/xml"
         elif path.path == "/many.xml": text, kind = feed(*(item(f"/{'hang' if i in Site.silent else 'a'}/s{i}", f"Story number {i} of the day", i + 1) for i in range(10))), "application/xml"
+        elif path.path == "/closed.xml": text, kind = feed(item("/secret/one", "First closed story", 1), item("/secret/two", "Second closed story", 2)), "application/xml"
         elif path.path.startswith("/hang/") or (path.path == "/archive" and Site.archive is None): return time.sleep(30)
         elif path.path == "/archive":
             status = Site.archive
@@ -120,6 +121,10 @@ out = os.path.join(TMP, "news.md"); r = run("today", "--sources", SOURCES, "--ou
 check("today: --out", r.returncode == 0 and r.stdout == "" and open(out, encoding="utf-8").read().startswith("# News"), r)
 MANY = os.path.join(TMP, "many.toml")
 with open(MANY, "w") as f: f.write(f'[Many]\nM = "http://127.0.0.1:{PORT}/many.xml"\n')
+CLOSED = os.path.join(TMP, "closed.toml")
+with open(CLOSED, "w") as f: f.write(f'[Many]\nM = "http://127.0.0.1:{PORT}/many.xml"\nClosed = "http://127.0.0.1:{PORT}/closed.xml"\n')
+r = run("today", "--sources", CLOSED, "--limit", "20", TEST_MODE="number")
+check("today: a source whose articles can't be read is named, with the reason", r.returncode == 0 and r.stderr.count("could be read") == 1 and "Closed: none of its 2 articles could be read (its robots.txt forbids it)." in r.stderr, r.stderr)
 many = lambda mode: run("today", "--sources", MANY, "--limit", "20", TEST_MODE=mode)
 places = lambda t, *what: [t.find(w) for w in what]
 r = many("number"); found = places(r.stdout, "All of the day.", *(f"### Written {n}\n\nSum of {n}.\n\n- [Story number {n - 1} of the day]" for n in range(1, 11)))

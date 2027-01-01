@@ -1,7 +1,7 @@
 use super::archive::{Search, read_answer};
 use super::article::{Article, clean_url, cut, each_article_once, plain};
 use super::feeds::read_feed;
-use super::reader::{moment_of, published};
+use super::reader::{Read, moment_of, published, silent};
 use super::sources::Source;
 use super::when::Span;
 use super::*;
@@ -404,4 +404,15 @@ fn site_build_handles_subdirs_and_refuses_dangling_or_regular_symlinks() {
         assert!(!outside.exists(), "dangling symlink must never be written through");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_source_that_gives_no_article_is_named_with_the_usual_reason() {
+    let of = |source: &str| Article { source: source.into(), ..Article::default() };
+    let (good, bad) = (|| Ok(Read { text: "x".into(), at: None }), |why: &str| Err(why.to_owned()));
+    let all = [of("NPR"), of("BBC"), of("NPR"), of("One"), of("BBC"), of("NPR")];
+    let read = [bad("no answer in time"), good(), bad("HTTP 404"), bad("HTTP 404"), bad("HTTP 404"), bad("no answer in time")];
+    let all: Vec<&Article> = all.iter().collect();
+    assert_eq!(silent(&all, &read), ["NPR: none of its 3 articles could be read (no answer in time)."]);
+    assert!(silent(&[], &[]).is_empty());
 }

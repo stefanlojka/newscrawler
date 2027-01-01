@@ -1,7 +1,7 @@
 //! Reads the articles that were chosen, as far as their sites let it.
 
 use super::article::{Article, cut};
-use crate::api::{Robots, ScrapeSpec, Scraped, parse_robots, robots_allowed, robots_target};
+use crate::api::{Fault, Robots, ScrapeSpec, Scraped, parse_robots, robots_allowed, robots_target};
 use crate::fetch::body_text;
 use crate::scrape::{Tools, Way, scrape_local};
 use futures_util::StreamExt;
@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -27,6 +27,31 @@ const TEXT_MIN: usize = 500;
 const SILENCE: Duration = Duration::from_secs(10);
 /// The same once three quarters are there.
 const SILENCE_AT_THE_END: Duration = Duration::from_secs(3);
+
+const NO_ANSWER: &str = "no answer in time";
+
+/// Why a page did not come, in few words.
+fn reason(f: &Fault) -> String {
+    match f.code.as_str() {
+        "SCRAPE_TIMEOUT" => NO_ANSWER.into(),
+        _ => cut(f.error.trim_end_matches('.'), 100),
+    }
+}
+
+/// A line for each source of which several articles were asked for and none could be read, with the usual
+/// reason. One alone may be a video.
+pub fn silent(articles: &[&Article], read: &[Result<Read, String>]) -> Vec<String> {
+    let mut by: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+    for (a, r) in articles.iter().zip(read) {
+        by.entry(&a.source).or_default().push(r.as_ref().err().map(String::as_str));
+    }
+    let of_one = |(source, whys): (&str, Vec<Option<&str>>)| {
+        let whys: Vec<&str> = whys.into_iter().collect::<Option<_>>()?;
+        let usual = whys.iter().max_by_key(|w| whys.iter().filter(|x| x == w).count())?;
+        (whys.len() > 1).then(|| format!("{source}: none of its {} articles could be read ({usual}).", whys.len()))
+    };
+    by.into_iter().filter_map(of_one).collect()
+}
 
 #[derive(Default)]
 pub struct Reader {
@@ -47,32 +72,45 @@ impl Reader {
         robots_allowed(cell.get_or_init(|| fetch).await, &robots_target(url))
     }
 
-    /// The text of an article, or `None` when there is none to get. Re-checks `robots.txt` on every
+    /// The text of an article, or why there is none to get. Re-checks `robots.txt` on every
     /// redirect hop so shortlinks/redirectors cannot bypass a destination site's rules.
-    async fn text(&self, tools: &Tools, url: &str) -> Option<Read> {
+    async fn text(&self, tools: &Tools, url: &str) -> Result<Read, String> {
         let spec = Arc::new(ScrapeSpec { timeout_ms: TIMEOUT_MS, ..ScrapeSpec::default() });
         let mut at = url.to_owned();
         for _ in 0..=crate::fetch::HOPS_MAX {
             if !self.may(tools, &at).await {
-                return None;
+                return Err("its robots.txt forbids it".into());
             }
             let l = scrape_local(tools, &at, &spec, Way { follow: false, want_links: false, named: false }).await;
             if let Some(next) = l.moved {
                 at = next;
                 continue;
             }
-            let Scraped::Page(p) = l.got else { return None };
+            let p = match l.got {
+                Scraped::Page(p) => p,
+                Scraped::Failed(f) => return Err(reason(&f)),
+                Scraped::Document(_) => return Err("there is no text".into()),
+            };
             let at = published(&serde_json::from_str(&p.metadata.object()).unwrap_or_default());
-            let text = p.markdown.filter(|_| !p.blocked && p.status < 400)?;
-            return (text.trim().len() >= TEXT_MIN).then(|| Read { text: cut(text.trim(), TEXT_MAX), at });
+            if p.blocked {
+                return Err("the site refuses programs".into());
+            }
+            if p.status >= 400 {
+                return Err(format!("HTTP {}", p.status));
+            }
+            let text = p.markdown.unwrap_or_default();
+            if text.trim().len() < TEXT_MIN {
+                return Err(if p.scripted { "it needs JavaScript".into() } else { "there is hardly any text".into() });
+            }
+            return Ok(Read { text: cut(text.trim(), TEXT_MAX), at });
         }
-        None
+        Err("too many redirects".into())
     }
 
-    /// What `articles` say, in their order. The few whose sites are silent are not waited for.
-    pub async fn read(&self, tools: &Tools, articles: &[&Article]) -> Vec<Option<Read>> {
+    /// What `articles` say, in their order, or why that is not known. The few whose sites are silent are not waited for.
+    pub async fn read(&self, tools: &Tools, articles: &[&Article]) -> Vec<Result<Read, String>> {
         let all = articles.len();
-        let mut texts = vec![None; all];
+        let mut texts = vec![Err(NO_ANSWER.to_owned()); all];
         let one = |(i, a): (usize, &&Article)| {
             let url = a.url.clone();
             async move { (i, self.text(tools, &url).await) }

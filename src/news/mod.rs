@@ -20,12 +20,12 @@ mod writer;
 mod tests;
 
 use crate::scrape::Tools;
-use crate::text::env;
+use crate::text::{env, one_line};
 use archive::{Archive, Search};
 use article::{Article, clean_url, cut, each_article_once, plain};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use reader::{Reader, moment_of};
+use reader::{Reader, moment_of, silent};
 use report::{entry, full, line, link, paragraphs};
 use serde_json::{Value, json};
 use sources::Source;
@@ -122,8 +122,9 @@ async fn read_articles(tools: &Tools, all: &mut [Article], places: &[usize], pre
     let wanted: Vec<&Article> = places.iter().map(|&i| &all[i]).collect();
     let mut texts = vec![None; all.len()];
     let read = Reader::default().read(tools, &wanted).await;
+    silent(&wanted, &read).iter().for_each(|l| eprintln!("{}", one_line(l)));
     for (&i, r) in places.iter().zip(read) {
-        let Some(r) = r else { continue };
+        let Ok(r) = r else { continue };
         texts[i] = Some(r.text);
         all[i].at = if prefer_page_date { r.at.or(all[i].at) } else { all[i].at.or(r.at) };
     }
