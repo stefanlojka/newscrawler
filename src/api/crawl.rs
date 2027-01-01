@@ -1,7 +1,7 @@
 //! One crawl, batch or map as a state machine: results go in, the next things to fetch come out.
 //! The host decides how to fetch and how many run at once, up to the job's own limit.
 
-use super::pace::{Pace, Strain};
+use super::pace::{PACE_MOST, PACE_START, Pace, Strain};
 use super::robots::{Robots, robots_allowed};
 use super::scope::*;
 use super::{Fault, ScrapeSpec, bad};
@@ -280,6 +280,8 @@ pub struct Crawl {
     next_at_ms: u64,
     /// What the site put off: pages by their index, and sitemaps.
     again: VecDeque<usize>,
+    /// Pages that gave no answer, and how many were asked for before each, for another try.
+    later: VecDeque<(usize, usize)>,
     sitemap_again: VecDeque<(usize, String)>,
     /// Until when nothing is fetched, how long that was for in all, and how many answers in a row
     /// asked for more than there is.
@@ -375,6 +377,7 @@ impl Crawl {
             visited: HashSet::new(),
             next_at_ms: 0,
             again: VecDeque::new(),
+            later: VecDeque::new(),
             sitemap_again: VecDeque::new(),
             paused_until_ms: 0,
             paused_ms: 0,
@@ -574,14 +577,23 @@ impl Crawl {
             // A site that says no more than that is not given up when there is no time left to wait.
             return self.paused_ms + wait <= PAUSES_MS && self.put_off(task, wait, now_ms);
         }
-        // A page that takes forever would hold up the end twice.
-        if stop.put_off >= if f.code == "SCRAPE_TIMEOUT" { 1 } else { 2 } {
-            return false;
-        }
-        stop.put_off += 1;
         self.active -= 1;
-        self.again.push_back(task.index);
+        self.later.push_back((task.index, self.sent));
         true
+    }
+
+    /// Takes back pages that failed, when they no longer meet the same crowd: when the width went down
+    /// since, others have had their turn, or there are no others.
+    fn take_back(&mut self) {
+        let Some(pace) = &self.pace else { return };
+        let none_left = self.again.is_empty() && self.sent == self.stops.len() && self.active < PACE_START;
+        while let Some(&(index, sent)) = self.later.front() {
+            if !none_left && pace.width() > PACE_START && self.sent < sent + 2 * PACE_MOST {
+                return;
+            }
+            self.later.pop_front();
+            self.again.push_back(index);
+        }
     }
 
     fn tell_pace(&mut self, was: usize) {
@@ -605,7 +617,7 @@ impl Crawl {
     pub fn counts(&self) -> (usize, usize) {
         let pending: usize = self.pending_robots.values().map(Vec::len).sum();
         let reading = usize::from(self.stage == Stage::Sitemaps && self.maps_out > 0);
-        let waiting = self.active + reading + self.again.len() + (self.stops.len() - self.sent) + pending;
+        let waiting = self.active + reading + self.again.len() + self.later.len() + (self.stops.len() - self.sent) + pending;
         let total = (self.kept + waiting).min(self.spec.limit.max(self.kept));
         (if self.stage == Stage::Done { self.kept } else { total }, self.kept)
     }
@@ -918,6 +930,7 @@ impl Crawl {
                 named: false,
             });
         }
+        self.take_back();
         if !self.gave_up && (!self.again.is_empty() || self.sent < self.stops.len()) && self.kept + self.active < self.spec.limit {
             if self.active >= self.width() {
                 return Step::Busy;
@@ -1100,6 +1113,7 @@ impl Crawl {
         self.need_robots.clear();
         self.pending_robots.clear();
         let mut left: Vec<usize> = std::mem::take(&mut self.again).into();
+        left.extend(std::mem::take(&mut self.later).into_iter().map(|(i, _)| i));
         while self.sent < self.stops.len() {
             left.push(self.take_next());
         }

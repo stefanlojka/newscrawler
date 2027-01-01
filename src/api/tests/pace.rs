@@ -13,6 +13,8 @@ struct Model {
     late: u64,
     /// Until when it refuses everything, from the 200th page on.
     sulks_ms: u64,
+    /// A page that is broken for everybody.
+    broken: &'static str,
 }
 
 struct Ran {
@@ -44,7 +46,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
                 if asked == 200 {
                     sulks = now + m.sulks_ms;
                 }
-                let over = t.purpose == Purpose::Page && (out.len() >= m.most || now < sulks);
+                let over = t.purpose == Purpose::Page && (out.len() >= m.most || now < sulks || t.url == m.broken);
                 let at = if over {
                     now + m.late
                 } else {
@@ -71,6 +73,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
         let got = match t.purpose {
             Purpose::Robots => Landed::Robots(parse_robots(robots)),
             Purpose::Sitemap => Landed::Sitemap(Sitemap::default()),
+            Purpose::Page if over && t.url == m.broken => Landed::Failed(Fault::new("HTTP_ERROR", "HTTP 503")),
             Purpose::Page if over => Landed::Failed(Fault::new(if m.no.starts_with("HTTP") { "HTTP_ERROR" } else { "FETCH_FAILED" }, m.no)),
             Purpose::Page => Landed::Page { url: t.url.clone(), links: if t.url == "https://e.com/" { all.clone() } else { vec![] } },
         };
@@ -80,7 +83,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     }
 }
 
-const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0 };
+const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0, broken: "" };
 
 #[test]
 fn a_site_that_keeps_up_gets_more_at_once() {
@@ -102,7 +105,7 @@ fn a_site_that_gets_no_faster_stays_at_eight() {
 #[test]
 fn a_site_that_refuses_gets_fewer_and_no_page_is_lost() {
     for no in ["HTTP 429", "HTTP 503", "The connection was reset."] {
-        for (most, late) in [(12, 5), (20, 5), (12, 500), (20, 500), (12, 3000), (20, 3000)] {
+        for (most, late) in [(9, 5), (12, 5), (15, 5), (20, 5), (31, 5), (9, 250), (12, 250), (15, 250), (12, 500), (20, 500), (12, 3000), (20, 3000)] {
             let r = crawl(&Model { most, no, late, ..ROOMY }, None, "");
             assert_eq!(r.failed, 0, "{no}, {most}, {late} ms");
             assert!(r.asked < PAGES + 100, "{no}, {most}, {late} ms: {} requests", r.asked);
@@ -143,4 +146,26 @@ fn a_page_that_was_on_its_way_when_the_width_went_up_is_not_lost() {
     }
     assert_eq!(p.width(), 16);
     assert!(p.strained(1, Strain::Failing));
+}
+
+#[test]
+fn one_broken_page_does_not_slow_the_others() {
+    let r = crawl(&Model { broken: "https://e.com/700", ..ROOMY }, None, "");
+    assert!(r.failed == 1 && r.peak == PACE_MOST && r.asked == PAGES + 2, "{} failed, {} requests", r.failed, r.asked);
+    assert!(!r.told.iter().any(|l| l.contains("can't take")), "{:?}", r.told);
+}
+
+#[test]
+fn tries_at_a_width_that_was_too_much_do_not_count() {
+    let mut p = Pace::default();
+    let fail = |p: &mut Pace, i| {
+        p.began(i, 32, 0);
+        p.strained(i, Strain::Failing)
+    };
+    p.widen(32);
+    assert!(fail(&mut p, 1) && fail(&mut p, 1));
+    assert!(fail(&mut p, 2) && fail(&mut p, 3) && fail(&mut p, 4));
+    assert_eq!(p.width(), 16);
+    assert!(fail(&mut p, 1) && fail(&mut p, 1));
+    assert!(!fail(&mut p, 1));
 }

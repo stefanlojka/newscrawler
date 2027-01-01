@@ -1,7 +1,7 @@
 //! How many pages of a site to fetch at once, found out while they come: more as long as that brings
 //! more of them in the same time, and fewer when the site refuses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Where it begins, which is also what a crawl does without this. It goes below only when the site says
 /// that there are too many requests.
@@ -9,6 +9,8 @@ pub const PACE_START: usize = 8;
 pub const PACE_MOST: usize = 32;
 /// The fewest pages that say how fast a site is.
 const SAMPLE: usize = 8;
+/// How often a page that gives no answer is tried again at one width.
+const TRIES: usize = 2;
 /// After so many samples without a refusal, a site that refused even the start gets one page more again.
 const CALM: usize = 4;
 
@@ -40,8 +42,10 @@ pub struct Pace {
     turn: usize,
     /// How long the pages of this turn took.
     took: Vec<u64>,
-    /// How many failed since the width last went down, or lately once it is found.
-    failed: usize,
+    /// Which pages failed since the width last went down, or lately once it is found.
+    failed: HashSet<usize>,
+    /// How often each was tried since then.
+    tries: HashMap<usize, usize>,
     /// The width before this one and its pages per ms, while it is open whether more is better.
     before: Option<(usize, f64)>,
     /// The usual time of a page once the width is found.
@@ -60,7 +64,8 @@ impl Default for Pace {
             peak: PACE_START,
             turn: 0,
             took: vec![],
-            failed: 0,
+            failed: HashSet::new(),
+            tries: HashMap::new(),
             before: None,
             settled: None,
             calm: 0,
@@ -78,6 +83,11 @@ impl Pace {
     /// The most it came to.
     pub fn peak(&self) -> usize {
         self.peak
+    }
+
+    #[cfg(test)]
+    pub fn widen(&mut self, width: usize) {
+        self.go(width);
     }
 
     fn go(&mut self, width: usize) {
@@ -117,7 +127,7 @@ impl Pace {
             return;
         }
         if let Some(settled) = self.settled {
-            self.failed = 0;
+            self.failed.clear();
             // The site has become slower, with these pages or with other visitors.
             if self.width > PACE_START && usual > settled.saturating_mul(2) {
                 self.go((self.width * 2 / 3).max(PACE_START));
@@ -148,11 +158,14 @@ impl Pace {
             return wide || how == Strain::TooMany;
         }
         // It may come late, when the width has gone up since: then that one is too much as well.
-        self.failed += 1;
+        self.failed.insert(page);
+        let tries = self.tries.entry(page).or_default();
+        *tries += 1;
+        let worth = how == Strain::TooMany || (wide && *tries <= TRIES);
         let fewer = match how {
             Strain::TooMany => true,
             // A few pages of a site may be broken for everybody.
-            Strain::Failing => wide && self.failed >= (b.width / 8).max(2),
+            Strain::Failing => wide && self.failed.len() >= (b.width / 8).max(2),
         };
         if fewer {
             let width = (b.width / 2).max(1);
@@ -164,9 +177,12 @@ impl Pace {
             }
             self.before = None;
             self.settled = None;
-            self.failed = 0;
+            self.failed.clear();
+            // What failed until now may have done so for the width alone.
+            self.tries.clear();
             self.go(width);
+            return wide || how == Strain::TooMany;
         }
-        wide || how == Strain::TooMany
+        worth
     }
 }

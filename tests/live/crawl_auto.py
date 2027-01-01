@@ -28,8 +28,9 @@ class Site:
         s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); s.daemon_threads = True; self.url = f"http://127.0.0.1:{s.server_address[1]}/"
         threading.Thread(target=s.serve_forever, daemon=True).start()
 
+OUT = []
 def crawl(s, how):
-    out = os.path.join(tempfile.mkdtemp(prefix="newscrawler-auto-"), "out"); t = time.time()
+    out = os.path.join(tempfile.mkdtemp(prefix="newscrawler-auto-"), "out"); OUT.append(out); t = time.time()
     p = run("crawl", s.url, "--limit", str(PAGES), "--out", out, *how)
     return p, time.time() - t, len([n for n in os.listdir(out) if n.endswith(".md")])
 
@@ -45,6 +46,8 @@ for no, what in ((429, "429"), (503, "503"), (0, "a closed connection")):
     s = Site(most=12, no=no); p, _, n = crawl(s, AUTO)
     # A connection that breaks is tried twice each time.
     check(f"a site that refuses with {what} gets fewer, and no page is lost", n == PAGES and "can't take" in p.stderr and s.asked < PAGES + (60 if no else 150), (n, s.asked, p.stderr[-400:]))
+s = Site(most=12, no=503); p, _, _ = crawl(s, [*AUTO, "--limit", "200"]); names = sorted(x for x in os.listdir(OUT[-1]) if x.endswith(".md"))
+check("a limit holds there, and the files are numbered without a gap", [int(x[:4]) for x in names] == list(range(1, 201)), (len(names), names[-3:], p.stderr[-300:]))
 s = Site(most=4); p, _, n = crawl(s, AUTO)
 check("also when 8 are too many", n == PAGES and s.asked < PAGES + 60, (n, s.asked, p.stderr[-600:]))
 p = run("scrape", roomy.url, *AUTO)
