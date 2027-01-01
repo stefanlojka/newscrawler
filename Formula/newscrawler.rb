@@ -6,23 +6,23 @@ class Newscrawler < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.1/newscrawler-aarch64-apple-darwin.tar.gz"
-      sha256 "b594a2dac9aaba0b6b6cdd1b9ba01e4de304cf71636f07d51200312b49bc0bc0"
+      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.2/newscrawler-aarch64-apple-darwin.tar.gz"
+      sha256 "ef81b2c3dd3559d0de944cbaaf543b72148380f7f060523b7027d25cd755d9ea"
     end
     on_intel do
-      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.1/newscrawler-x86_64-apple-darwin.tar.gz"
-      sha256 "06198ad6087407f3edd91159365d150036e9ced4c0391a832988409546954089"
+      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.2/newscrawler-x86_64-apple-darwin.tar.gz"
+      sha256 "c1958489f9e9a56c9bd3b04bb9081db3311384e3b4b558e1d000bd4254583055"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.1/newscrawler-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "05b9e8558d0ce327fd254d3a5e900fa75aec6205d174988d4aad73e12901416a"
+      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.2/newscrawler-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "2979e78919fb6db42212fa64363d8d9a916dbf1f2b17ae3692eb6c6703b6bc01"
     end
     on_intel do
-      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.1/newscrawler-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fb9811a6302f1df7621824e8cf5ff363e2a70b85e7967c2bd78f76b4b45f9e98"
+      url "https://github.com/stefanlojka/newscrawler/releases/download/v0.9.2/newscrawler-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "7709e39a11700ed7016be7ef9ab3d4d6792eecd4222ef5dd6857cd34b39e8abe"
     end
   end
 
