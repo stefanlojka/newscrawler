@@ -149,6 +149,8 @@ newscrawler search "rust web crawler"                             # on Firecrawl
 
 **`--update`** keeps what it knows of each page in a hidden file in the folder. From the second time on it asks the site only whether a page has changed, and an unchanged one is not sent or converted again. Sites that don't tell versions apart are fetched whole. When a page gets another number, its old file is removed. Files of pages that the site has no more stay. A crawl with other page options, or with another version of newscrawler, starts anew.
 
+**`--concurrency auto`** starts with 8 pages at once, and goes up to 32 while that is faster. When a site refuses, it asks for fewer at once. If that does not help, the site counts the pages in a time: then newscrawler finds out how many it allows, and stays just below. It waits up to 5 minutes in all for that.
+
 `newscrawler help` lists every flag. It exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense. Apart from the program's name, the commands, flags, API and files are the original's, so its [guide](https://github.com/firecrawl/firecrawl-blood/blob/main/GUIDE.md) applies, except for what is listed under [Differences](#differences).
 
 ## What leaves your machine

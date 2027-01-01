@@ -1,5 +1,6 @@
 //! How many pages of a site to fetch at once, found out while they come: more as long as that brings
-//! more of them in the same time, and fewer when the site refuses.
+//! more of them in the same time, and fewer when the site refuses. A site may also count the pages in a
+//! time, however few come at once. Then this finds out how many it allows, and keeps just below.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +14,20 @@ const SAMPLE: usize = 8;
 const TRIES: usize = 2;
 /// After so many samples without a refusal, a site that refused even the start gets one page more again.
 const CALM: usize = 4;
+
+/// After so many refusals in a row, each with twice the wait, the site is left alone.
+const FRUITLESS_MAX: u32 = 6;
+/// So many pages without a refusal make the rate a tenth higher.
+const GOOD: usize = 30;
+
+/// How many pages a site allows in a time.
+#[derive(Debug)]
+struct Rate {
+    per_s: f64,
+    next_ms: f64,
+    good: usize,
+    good_wanted: usize,
+}
 
 /// A page on its way.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +68,16 @@ pub struct Pace {
     /// Samples since the site last refused, and how many it takes to go on.
     calm: usize,
     calm_wanted: usize,
+    /// The widest at which a whole round came without a refusal. If that is refused later, it is not for
+    /// the width.
+    proved: usize,
+    rate: Option<Rate>,
+    /// When the site last refused after it had given pages, and how many it gave since.
+    since: Option<u64>,
+    given: usize,
+    /// When it last refused at all, and how often in a row.
+    refused_at: Option<u64>,
+    fruitless: u32,
     out: HashMap<usize, Began>,
 }
 
@@ -70,6 +95,12 @@ impl Default for Pace {
             settled: None,
             calm: 0,
             calm_wanted: CALM,
+            proved: 0,
+            rate: None,
+            since: None,
+            given: 0,
+            refused_at: None,
+            fruitless: 0,
             out: HashMap::new(),
         }
     }
@@ -83,6 +114,22 @@ impl Pace {
     /// The most it came to.
     pub fn peak(&self) -> usize {
         self.peak
+    }
+
+    /// Before when the next page is too early.
+    pub fn next_ms(&self) -> u64 {
+        self.rate.as_ref().map_or(0, |r| r.next_ms.ceil() as u64)
+    }
+
+    /// The pages a minute that the site seems to allow, if it counts them.
+    pub fn a_minute(&self) -> Option<u64> {
+        self.rate.as_ref().map(|r| (r.per_s * 60.0).round().max(1.0) as u64)
+    }
+
+    /// How long to leave the site alone after a refusal that names no time, or `None` when that has been
+    /// of no use.
+    pub fn wait_ms(&self) -> Option<u64> {
+        (self.fruitless < FRUITLESS_MAX).then(|| 1000 << self.fruitless)
     }
 
     #[cfg(test)]
@@ -101,11 +148,27 @@ impl Pace {
     /// A page is fetched, `active` of them now.
     pub fn began(&mut self, page: usize, active: usize, now_ms: u64) {
         self.out.insert(page, Began { at_ms: now_ms, turn: self.turn, width: self.width, full: active >= self.width });
+        if let Some(r) = &mut self.rate {
+            r.next_ms = r.next_ms.max(now_ms as f64) + 1000.0 / r.per_s;
+        }
     }
 
     /// The site answered.
     pub fn came(&mut self, page: usize, now_ms: u64) {
-        let Some(b) = self.out.remove(&page).filter(|b| b.full && b.turn == self.turn) else { return };
+        let Some(b) = self.out.remove(&page) else { return };
+        self.given += 1;
+        self.fruitless = 0;
+        if let Some(r) = &mut self.rate {
+            r.good += 1;
+            if r.good >= r.good_wanted {
+                r.good = 0;
+                r.per_s = (r.per_s * 1.1).min(1000.0);
+            }
+            return;
+        }
+        if !b.full || b.turn != self.turn {
+            return;
+        }
         self.took.push(now_ms.saturating_sub(b.at_ms).max(1));
         if self.took.len() < SAMPLE.max(self.width) {
             return;
@@ -114,6 +177,7 @@ impl Pace {
         let usual = (self.took.iter().sum::<u64>() / self.took.len() as u64).max(1);
         let speed = self.width as f64 / usual as f64;
         self.took.clear();
+        self.proved = self.proved.max(self.width);
         if self.width < PACE_START.min(self.most) {
             return self.go(self.width + 1);
         }
@@ -150,39 +214,83 @@ impl Pace {
 
     /// The site did not give the page. Answers whether it may be for too many requests of this crawl, so
     /// that the page is worth another try.
-    pub fn strained(&mut self, page: usize, how: Strain) -> bool {
+    pub fn strained(&mut self, page: usize, how: Strain, now_ms: u64) -> bool {
         let Some(b) = self.out.remove(&page) else { return false };
+        if how == Strain::TooMany {
+            self.refused(b, now_ms);
+            return true;
+        }
         let wide = b.width > PACE_START;
         if self.width < b.width {
             // It is one of those for which the width went down already.
-            return wide || how == Strain::TooMany;
+            return wide;
         }
         // It may come late, when the width has gone up since: then that one is too much as well.
         self.failed.insert(page);
         let tries = self.tries.entry(page).or_default();
         *tries += 1;
-        let worth = how == Strain::TooMany || (wide && *tries <= TRIES);
-        let fewer = match how {
-            Strain::TooMany => true,
-            // A few pages of a site may be broken for everybody.
-            Strain::Failing => wide && self.failed.len() >= (b.width / 8).max(2),
-        };
-        if fewer {
-            let width = (b.width / 2).max(1);
-            // It does not try again what the site has refused.
-            self.most = self.most.min(if wide { width.max(PACE_START) } else { b.width - 1 }).max(1);
-            if !wide {
-                self.calm = 0;
-                self.calm_wanted *= 2;
-            }
-            self.before = None;
-            self.settled = None;
-            self.failed.clear();
-            // What failed until now may have done so for the width alone.
-            self.tries.clear();
-            self.go(width);
-            return wide || how == Strain::TooMany;
+        let worth = wide && *tries <= TRIES;
+        // A few pages of a site may be broken for everybody.
+        if wide && self.failed.len() >= (b.width / 8).max(2) {
+            self.narrow(b.width);
+            return true;
         }
         worth
+    }
+
+    /// The site can't take this width.
+    fn narrow(&mut self, from: usize) {
+        let width = (from / 2).max(1);
+        let wide = from > PACE_START;
+        // It does not try again what the site has refused.
+        self.most = self.most.min(if wide { width.max(PACE_START) } else { from - 1 }).max(1);
+        if !wide {
+            self.calm = 0;
+            self.calm_wanted *= 2;
+        }
+        self.before = None;
+        self.settled = None;
+        self.failed.clear();
+        // What failed until now may have done so for the width alone.
+        self.tries.clear();
+        self.go(width);
+    }
+
+    /// The site says that there are too many requests: at once, or in a time.
+    fn refused(&mut self, b: Began, now_ms: u64) {
+        if self.refused_at.is_some_and(|t| b.at_ms <= t) {
+            // It was on its way when another was refused.
+            return;
+        }
+        self.refused_at = Some(now_ms);
+        if self.since.is_some() && self.given == 0 {
+            // It gives nothing at all, so it needs time and not another pace.
+            self.fruitless += 1;
+            return;
+        }
+        // What it allows was used up at both refusals, so what it gave between them is what it allows in
+        // that time.
+        let allowed = self.since.map(|t| self.given as f64 * 1000.0 / now_ms.saturating_sub(t).max(1) as f64 * 0.9);
+        self.since = Some(now_ms);
+        self.given = 0;
+        if let Some(r) = &mut self.rate {
+            r.per_s = (r.per_s * 0.9).min(allowed.unwrap_or(r.per_s)).max(0.1);
+            r.good = 0;
+            r.good_wanted *= 2;
+        } else if b.width > self.proved && self.width > 1 {
+            self.narrow(b.width);
+        } else {
+            let width = self.proved.max(PACE_START);
+            self.before = None;
+            self.settled = None;
+            if let Some(per_s) = allowed {
+                self.rate = Some(Rate { per_s: per_s.max(0.1), next_ms: 0.0, good: 0, good_wanted: GOOD });
+                self.most = width;
+                self.go(width);
+            } else {
+                self.most = PACE_START;
+                self.go(PACE_START);
+            }
+        }
     }
 }

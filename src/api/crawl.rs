@@ -319,6 +319,7 @@ const SEARCH_MS: u64 = 10_000;
 const SITEMAP_URLS: usize = 50_000;
 /// The most that all pauses for Retry-After may come to.
 const PAUSES_MS: u64 = 30_000;
+const PAUSES_AT_OWN_PACE_MS: u64 = 300_000;
 /// How often one page may be put off.
 const PUT_OFF_MAX: usize = 5;
 /// After so many answers in a row that ask for a longer pause, the site is left alone.
@@ -559,23 +560,27 @@ impl Crawl {
     /// Whether a page is fetched again, because it may have failed only for too many at once. If so, there
     /// is no need for `landed`. It is never so when the caller has set the pace.
     pub fn once_more(&mut self, task: &Task, got: &Landed, now_ms: u64) -> bool {
-        let was = self.width();
+        let was = (self.width(), self.a_minute());
         let (Some(pace), Landed::Failed(f), Purpose::Page) = (&mut self.pace, got, task.purpose) else { return false };
         let how = match (f.code.as_str(), f.error.as_str()) {
             ("HTTP_ERROR", "HTTP 429") => Strain::TooMany,
             ("HTTP_ERROR", "HTTP 502" | "HTTP 503" | "HTTP 504") | ("SCRAPE_TIMEOUT" | "FETCH_FAILED", _) => Strain::Failing,
             _ => return false,
         };
-        let worth = pace.strained(task.index, how);
+        let worth = pace.strained(task.index, how, now_ms);
+        let wait = pace.wait_ms();
         self.tell_pace(was);
         let Some(stop) = self.stops.get_mut(task.index) else { return false };
         if !worth || self.stage == Stage::Done || self.gave_up || self.active == 0 {
             return false;
         }
         if how == Strain::TooMany {
-            let wait = 1000 << stop.put_off.min(PUT_OFF_MAX);
-            // A site that says no more than that is not given up when there is no time left to wait.
-            return self.paused_ms + wait <= PAUSES_MS && self.put_off(task, wait, now_ms);
+            let Some(wait) = wait else {
+                stop.refused = true;
+                self.refusals += 1;
+                return false;
+            };
+            return self.hold(task, wait, now_ms, false);
         }
         self.active -= 1;
         self.later.push_back((task.index, self.sent));
@@ -596,11 +601,27 @@ impl Crawl {
         }
     }
 
-    fn tell_pace(&mut self, was: usize) {
-        let now = self.width();
-        if now < was {
-            self.told.push(format!("The site can't take {was} pages at once, so it is asked for {now}."));
+    fn a_minute(&self) -> Option<u64> {
+        self.pace.as_ref().and_then(Pace::a_minute)
+    }
+
+    /// Tells when there are fewer at once or in a minute than there `was`.
+    fn tell_pace(&mut self, was: (usize, Option<u64>)) {
+        match (was.1, self.a_minute()) {
+            (None, Some(n)) => self.told.push(format!("The site seems to allow about {n} pages a minute, so it is asked for no more.")),
+            (Some(was), Some(n)) if n < was => self.told.push(format!("The site allows fewer, so it is asked for {n} pages a minute.")),
+            _ => {
+                let now = self.width();
+                if now < was.0 {
+                    self.told.push(format!("The site can't take {} pages at once, so it is asked for {now}.", was.0));
+                }
+            }
         }
+    }
+
+    /// How long a job waits for a site in all. One that finds its own pace has to find it out first.
+    fn pauses_max(&self) -> u64 {
+        if self.pace.is_some() { PAUSES_AT_OWN_PACE_MS } else { PAUSES_MS }
     }
 
     /// The address it starts from.
@@ -935,7 +956,7 @@ impl Crawl {
             if self.active >= self.width() {
                 return Step::Busy;
             }
-            let at_ms = self.next_at_ms.max(self.paused_until_ms);
+            let at_ms = self.next_at_ms.max(self.paused_until_ms).max(self.pace.as_ref().map_or(0, Pace::next_ms));
             if at_ms > now_ms {
                 return Step::Wait { ms: at_ms - now_ms };
             }
@@ -1058,41 +1079,45 @@ impl Crawl {
     /// then fetches nothing until that is over, and asks for the same thing again. If it does not, hand in
     /// what came with `landed`. Pages of a batch are on many sites, and one does not hold up the others.
     pub fn put_off(&mut self, task: &Task, wait_ms: u64, now_ms: u64) -> bool {
+        self.hold(task, wait_ms, now_ms, true)
+    }
+
+    /// The same, and whether the site `asked` for just this pause.
+    fn hold(&mut self, task: &Task, wait_ms: u64, now_ms: u64, asked: bool) -> bool {
         if self.stage == Stage::Done || *self.out(task.purpose) == 0 || self.kind == Kind::Batch {
             return false;
         }
         let page = task.purpose == Purpose::Page;
+        let put_off_max = if self.pace.is_some() { 2 * PUT_OFF_MAX } else { PUT_OFF_MAX };
         if task.purpose == Purpose::Robots && self.stage != Stage::Robots {
             return false;
         }
-        if page && (self.stops.get(task.index).is_none_or(|s| s.put_off >= PUT_OFF_MAX) || site_domain(&host_key(&task.url)) != self.scope.domain) {
+        if page && (self.stops.get(task.index).is_none_or(|s| s.put_off >= put_off_max) || site_domain(&host_key(&task.url)) != self.scope.domain) {
             return false;
         }
-        let was = self.width();
+        let was = (self.width(), self.a_minute());
         if page && let Some(p) = &mut self.pace {
-            p.strained(task.index, Strain::TooMany);
+            p.strained(task.index, Strain::TooMany, now_ms);
             self.tell_pace(was);
         }
+        let most = self.pauses_max();
         // Pages that were fetched side by side share one pause.
         let until = now_ms.saturating_add(wait_ms.max(1000));
         let more = until.saturating_sub(self.paused_until_ms.max(now_ms));
-        if self.paused_ms.saturating_add(more) > PAUSES_MS {
+        if self.paused_ms.saturating_add(more) > most {
             self.refusals += 1;
             if page {
                 self.stops[task.index].refused = true;
             } else if task.purpose == Purpose::Robots || self.stage == Stage::Sitemaps {
-                self.told.push(format!(
-                    "{} asks for a longer pause than newscrawler makes ({} s in all), so it was not read.",
-                    clip(&task.url),
-                    PAUSES_MS / 1000
-                ));
+                self.told.push(format!("{} asks for a longer pause than newscrawler makes ({} s in all), so it was not read.", clip(&task.url), most / 1000));
             }
             return false;
         }
         self.paused_ms += more;
         self.paused_until_ms = self.paused_until_ms.max(until);
         if more >= 1000 {
-            self.told.push(format!("The site asks for a pause, so nothing is fetched for {} s.", (until - now_ms).div_ceil(1000)));
+            let why = if asked { "asks for a pause" } else { "refuses requests for now" };
+            self.told.push(format!("The site {why}, so nothing is fetched for {} s.", (until - now_ms).div_ceil(1000)));
         }
         *self.out(task.purpose) -= 1;
         match task.purpose {
@@ -1125,7 +1150,7 @@ impl Crawl {
         }
         self.told.push(format!(
             "The site asks for a longer pause than newscrawler makes ({} s in all), so {} more page(s) were not fetched.",
-            PAUSES_MS / 1000,
+            self.pauses_max() / 1000,
             left.len()
         ));
     }

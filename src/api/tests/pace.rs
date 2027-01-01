@@ -15,6 +15,9 @@ struct Model {
     sulks_ms: u64,
     /// A page that is broken for everybody.
     broken: &'static str,
+    /// How many pages it allows in so many ms, and whether it gives them all at the start of that time.
+    allows: (usize, u64),
+    at_start: bool,
 }
 
 struct Ran {
@@ -37,6 +40,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     let mut free = vec![0u64; m.cores];
     let mut told = vec![];
     let (mut now, mut peak, mut asked, mut sulks) = (0, 0, 0, 0);
+    let (mut has, mut window) = (m.allows.0 as f64, 0);
     loop {
         let step = c.next(now);
         told.append(&mut c.told);
@@ -47,6 +51,17 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
                     sulks = now + m.sulks_ms;
                 }
                 let over = t.purpose == Purpose::Page && (out.len() >= m.most || now < sulks || t.url == m.broken);
+                let over = over || {
+                    if m.at_start && now / m.allows.1 > window / m.allows.1 {
+                        has = m.allows.0 as f64;
+                    } else if !m.at_start {
+                        has = (has + (now - window) as f64 * m.allows.0 as f64 / m.allows.1 as f64).min(m.allows.0 as f64);
+                    }
+                    window = now;
+                    let none = t.purpose == Purpose::Page && m.allows.0 > 0 && has < 1.0;
+                    has -= f64::from(u8::from(t.purpose == Purpose::Page && !none));
+                    none
+                };
                 let at = if over {
                     now + m.late
                 } else {
@@ -83,7 +98,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     }
 }
 
-const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0, broken: "" };
+const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0, broken: "", allows: (0, 1), at_start: false };
 
 #[test]
 fn a_site_that_keeps_up_gets_more_at_once() {
@@ -145,7 +160,7 @@ fn a_page_that_was_on_its_way_when_the_width_went_up_is_not_lost() {
         }
     }
     assert_eq!(p.width(), 16);
-    assert!(p.strained(1, Strain::Failing));
+    assert!(p.strained(1, Strain::Failing, 0));
 }
 
 #[test]
@@ -160,7 +175,7 @@ fn tries_at_a_width_that_was_too_much_do_not_count() {
     let mut p = Pace::default();
     let fail = |p: &mut Pace, i| {
         p.began(i, 32, 0);
-        p.strained(i, Strain::Failing)
+        p.strained(i, Strain::Failing, 0)
     };
     p.widen(32);
     assert!(fail(&mut p, 1) && fail(&mut p, 1));
@@ -168,4 +183,15 @@ fn tries_at_a_width_that_was_too_much_do_not_count() {
     assert_eq!(p.width(), 16);
     assert!(fail(&mut p, 1) && fail(&mut p, 1));
     assert!(!fail(&mut p, 1));
+}
+
+#[test]
+fn a_site_that_counts_pages_in_a_time_gets_just_what_it_allows() {
+    for (allows, at_start) in [((20, 4000), false), ((100, 10_000), false), ((100, 10_000), true), ((300, 60_000), true), ((40, 1000), false)] {
+        let r = crawl(&Model { no: "HTTP 429", allows, at_start, ..ROOMY }, None, "");
+        let best = (PAGES - allows.0) as u64 * allows.1 / allows.0 as u64;
+        assert_eq!(r.failed, 0, "{allows:?} {at_start} {:?}", r.told);
+        assert!(r.asked < PAGES + 40 && r.ms < best * 3 / 2 + 5000, "{allows:?} {at_start}: {} requests, {} ms, at best {best}", r.asked, r.ms);
+        assert!(r.told.iter().any(|l| l.contains("pages a minute")), "{:?}", r.told);
+    }
 }
