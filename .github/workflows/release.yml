@@ -82,3 +82,35 @@ jobs:
           # All but its first line, which is the title.
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq '.message | sub("^[^\n]*\n+"; "")' > ../notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file ../notes.md --title "newscrawler ${GITHUB_REF_NAME#v}" newscrawler-* SHA256SUMS
+
+  # Homebrew reads the formula from main.
+  formula:
+    needs: publish
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ANALYTICS: 1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Write it
+        run: |
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP"
+          mkdir -p Formula
+          .github/formula.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/newscrawler.rb"
+          mv "$RUNNER_TEMP/newscrawler.rb" Formula/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula
+          git diff --cached --quiet || git commit -m "Homebrew: newscrawler ${GITHUB_REF_NAME#v}"
+      - name: Try it
+        run: |
+          brew tap stefanlojka/newscrawler "$PWD"
+          brew install stefanlojka/newscrawler/newscrawler
+          brew test stefanlojka/newscrawler/newscrawler
+      - run: git push origin HEAD:main

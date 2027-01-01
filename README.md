@@ -28,7 +28,18 @@ curl -L https://github.com/stefanlojka/newscrawler/releases/latest/download/news
 | Linux, ARM | `newscrawler-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows | `newscrawler-x86_64-pc-windows-msvc.zip` |
 
-`SHA256SUMS` has their checksums. The programs are not signed, so macOS refuses one that a browser downloaded. The `curl` command above avoids that.
+`SHA256SUMS` has their checksums. The programs are not signed, so macOS refuses one that a browser downloaded. The `curl` command above avoids that, and so does Homebrew.
+
+### With Homebrew
+
+On macOS or Linux:
+
+```sh
+brew tap stefanlojka/newscrawler https://github.com/stefanlojka/newscrawler
+brew install stefanlojka/newscrawler/newscrawler
+```
+
+`brew upgrade newscrawler` brings a newer version.
 
 ### From the source
 
@@ -184,7 +195,7 @@ What you may notice:
 - **`today`, `topic`, `crawl --update` and `crawl --concurrency auto`** are new.
 - The HTML cleaning and Markdown rules are ported one by one, with their tests.
 
-There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.7.0` at the end of the User-Agent; `--user-agent` changes it.
+There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.8.0` at the end of the User-Agent; `--user-agent` changes it.
 
 ## Tests
 
