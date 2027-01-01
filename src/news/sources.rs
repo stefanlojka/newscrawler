@@ -22,7 +22,7 @@ pub const DEFAULT: &str = r#"# The feeds that `newscrawler today` reads, by sect
 "BBC News" = "https://feeds.bbci.co.uk/news/world/rss.xml"
 "The Guardian" = "https://www.theguardian.com/world/rss"
 "Al Jazeera" = "https://www.aljazeera.com/xml/rss/all.xml"
-"NPR" = "https://feeds.npr.org/1001/rss.xml"
+"PBS NewsHour" = "https://www.pbs.org/newshour/feeds/rss/headlines"
 "Deutsche Welle" = "https://rss.dw.com/rdf/rss-en-world"
 "France 24" = "https://www.france24.com/en/rss"
 
