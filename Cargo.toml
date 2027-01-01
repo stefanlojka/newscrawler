@@ -1,6 +1,6 @@
 [package]
 name = "newscrawler"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.91"
 description = "News reports with sources, and a web crawler with Firecrawl's API and MCP tools, on your own machine"
