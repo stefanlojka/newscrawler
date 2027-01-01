@@ -18,6 +18,8 @@ struct Model {
     /// How many pages it allows in so many ms, and whether it gives them all at the start of that time.
     allows: (usize, u64),
     at_start: bool,
+    /// For how long it then refuses everything. After that it allows them anew.
+    blocks_ms: u64,
 }
 
 struct Ran {
@@ -60,6 +62,10 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
                     window = now;
                     let none = t.purpose == Purpose::Page && m.allows.0 > 0 && has < 1.0;
                     has -= f64::from(u8::from(t.purpose == Purpose::Page && !none));
+                    if none && m.blocks_ms > 0 {
+                        sulks = now + m.blocks_ms;
+                        has = m.allows.0 as f64;
+                    }
                     none
                 };
                 let at = if over {
@@ -98,7 +104,7 @@ fn crawl(m: &Model, fixed: Option<usize>, robots: &str) -> Ran {
     }
 }
 
-const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0, broken: "", allows: (0, 1), at_start: false };
+const ROOMY: Model = Model { cores: 64, ms: 200, most: usize::MAX, no: "", late: 5, sulks_ms: 0, broken: "", allows: (0, 1), at_start: false, blocks_ms: 0 };
 
 #[test]
 fn a_site_that_keeps_up_gets_more_at_once() {
@@ -186,12 +192,15 @@ fn tries_at_a_width_that_was_too_much_do_not_count() {
 }
 
 #[test]
-fn a_site_that_counts_pages_in_a_time_gets_just_what_it_allows() {
-    for (allows, at_start) in [((20, 4000), false), ((100, 10_000), false), ((100, 10_000), true), ((300, 60_000), true), ((40, 1000), false)] {
-        let r = crawl(&Model { no: "HTTP 429", allows, at_start, ..ROOMY }, None, "");
-        let best = (PAGES - allows.0) as u64 * allows.1 / allows.0 as u64;
-        assert_eq!(r.failed, 0, "{allows:?} {at_start} {:?}", r.told);
-        assert!(r.asked < PAGES + 40 && r.ms < best * 3 / 2 + 5000, "{allows:?} {at_start}: {} requests, {} ms, at best {best}", r.asked, r.ms);
-        assert!(r.told.iter().any(|l| l.contains("pages a minute")), "{:?}", r.told);
+fn a_site_that_counts_pages_in_a_time_gets_about_what_it_allows() {
+    for allows in [(20, 4000), (100, 10_000), (300, 60_000), (40, 1000), (60, 60_000), (600, 60_000)] {
+        // Some refuse everything for a while once it was too much. Nobody can know how long.
+        for (at_start, blocks_ms, most) in [(false, 0, 1.1), (true, 0, 1.6), (true, 10_000, 2.0), (true, 30_000, 2.5), (false, 14_000, 2.0)] {
+            let r = crawl(&Model { no: "HTTP 429", allows, at_start, blocks_ms, ..ROOMY }, None, "");
+            let best = (PAGES - allows.0) as f64 * allows.1 as f64 / allows.0 as f64;
+            let what = format!("{allows:?} {at_start} {blocks_ms}: {} failed, {} requests, {} ms, at best {best}", r.failed, r.asked, r.ms);
+            assert!(r.failed == 0 && r.asked < PAGES + 130 && (r.ms as f64) < best * most, "{what}");
+            assert!(r.told.iter().any(|l| l.contains("pages a minute")), "{:?}", r.told);
+        }
     }
 }

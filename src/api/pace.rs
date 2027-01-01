@@ -17,16 +17,49 @@ const CALM: usize = 4;
 
 /// After so many refusals in a row, each with twice the wait, the site is left alone.
 const FRUITLESS_MAX: u32 = 6;
-/// So many pages without a refusal make the rate a tenth higher.
-const GOOD: usize = 30;
+/// After so long without a refusal the rate goes up, and after each refusal it takes longer, up to the most.
+const PATIENCE_MS: u64 = 20_000;
+const PATIENCE_MOST_MS: u64 = 240_000;
 
 /// How many pages a site allows in a time.
 #[derive(Debug)]
 struct Rate {
     per_s: f64,
     next_ms: f64,
-    good: usize,
-    good_wanted: usize,
+    /// The rate that was refused last. Near it, it goes up in small steps.
+    refused: f64,
+    /// The last one that went well for a while.
+    good: f64,
+    raised_ms: u64,
+    patience_ms: u64,
+}
+
+impl Rate {
+    fn new(per_s: f64, now_ms: u64) -> Rate {
+        Rate { per_s: per_s.max(0.1), next_ms: 0.0, refused: per_s, good: 0.0, raised_ms: now_ms, patience_ms: PATIENCE_MS }
+    }
+
+    /// The site gave a page.
+    fn goes_well(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.raised_ms) < self.patience_ms {
+            return;
+        }
+        self.raised_ms = now_ms;
+        self.good = self.per_s;
+        let near = (0.8..1.1).contains(&(self.per_s / self.refused));
+        self.per_s = (self.per_s * if near { 1.1 } else { 1.25 }).min(1000.0);
+    }
+
+    /// It refused one, after it had given as many as `allowed` in a second.
+    fn goes_down(&mut self, allowed: f64, now_ms: u64) {
+        self.refused = self.per_s;
+        // A site that blocks for a while seems to allow less than it does, so it goes back to what went
+        // well, and to less each time.
+        self.good *= 0.9;
+        self.per_s = (self.per_s * 0.9).min(allowed).max(self.good).min(self.per_s * 0.95).max(0.1);
+        self.raised_ms = now_ms;
+        self.patience_ms = (self.patience_ms * 3 / 2).min(PATIENCE_MOST_MS);
+    }
 }
 
 /// A page on its way.
@@ -159,11 +192,7 @@ impl Pace {
         self.given += 1;
         self.fruitless = 0;
         if let Some(r) = &mut self.rate {
-            r.good += 1;
-            if r.good >= r.good_wanted {
-                r.good = 0;
-                r.per_s = (r.per_s * 1.1).min(1000.0);
-            }
+            r.goes_well(now_ms);
             return;
         }
         if !b.full || b.turn != self.turn {
@@ -274,9 +303,7 @@ impl Pace {
         self.since = Some(now_ms);
         self.given = 0;
         if let Some(r) = &mut self.rate {
-            r.per_s = (r.per_s * 0.9).min(allowed.unwrap_or(r.per_s)).max(0.1);
-            r.good = 0;
-            r.good_wanted *= 2;
+            r.goes_down(allowed.unwrap_or(r.per_s), now_ms);
         } else if b.width > self.proved && self.width > 1 {
             self.narrow(b.width);
         } else {
@@ -284,7 +311,7 @@ impl Pace {
             self.before = None;
             self.settled = None;
             if let Some(per_s) = allowed {
-                self.rate = Some(Rate { per_s: per_s.max(0.1), next_ms: 0.0, good: 0, good_wanted: GOOD });
+                self.rate = Some(Rate::new(per_s, now_ms));
                 self.most = width;
                 self.go(width);
             } else {

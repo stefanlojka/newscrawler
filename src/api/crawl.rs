@@ -320,6 +320,8 @@ const SITEMAP_URLS: usize = 50_000;
 /// The most that all pauses for Retry-After may come to.
 const PAUSES_MS: u64 = 30_000;
 const PAUSES_AT_OWN_PACE_MS: u64 = 300_000;
+/// Each page that comes then allows so much more: a site that gives its pages in portions is worth the wait.
+const PAUSE_EARNED_MS: u64 = 5000;
 /// How often one page may be put off.
 const PUT_OFF_MAX: usize = 5;
 /// After so many answers in a row that ask for a longer pause, the site is left alone.
@@ -1036,6 +1038,7 @@ impl Crawl {
         }
         if let Some(p) = &mut self.pace {
             p.came(task.index, now_ms);
+            self.paused_ms = self.paused_ms.saturating_sub(PAUSE_EARNED_MS);
         }
         let Some(stop) = self.stops.get(task.index) else { return false };
         let (refused, depth) = (stop.refused, stop.depth);
