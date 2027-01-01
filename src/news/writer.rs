@@ -3,6 +3,8 @@
 use super::article::{clean_url, cut};
 use super::settings::Llm;
 use crate::text::{env, one_line, why};
+#[cfg(unix)]
+use crate::workdir::GroupKill;
 use crate::workdir::WorkDir;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -143,27 +145,6 @@ struct Printed {
     out: String,
     err: String,
     fine: bool,
-}
-
-/// Kills the entire Unix process group if dropped before the child finishes (prevents orphaned
-/// grandchild processes spawned by `/bin/sh -c` on timeout).
-#[cfg(unix)]
-struct GroupKill(Option<u32>);
-
-#[cfg(unix)]
-impl Drop for GroupKill {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            // Safety: killing our own freshly spawned process group (set via `process_group(0)`).
-            #[allow(unsafe_code)]
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-9", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
 }
 
 /// Runs a program that gets `given` on its standard input, bounding captured output to `OUTPUT_MAX`.

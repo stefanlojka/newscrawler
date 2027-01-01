@@ -1,4 +1,4 @@
-//! A private, empty directory for a program that this one starts.
+//! For programs that this one starts: a private, empty directory, and their end.
 
 use crate::text::why;
 use std::io::ErrorKind;
@@ -37,6 +37,27 @@ impl Drop for WorkDir {
                 Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(25)),
                 _ => return,
             }
+        }
+    }
+}
+
+/// Kills the entire Unix process group if dropped before the child finishes (prevents orphaned
+/// grandchild processes spawned by `/bin/sh -c` on timeout).
+#[cfg(unix)]
+pub struct GroupKill(pub Option<u32>);
+
+#[cfg(unix)]
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            // Safety: killing our own freshly spawned process group (set via `process_group(0)`).
+            #[allow(unsafe_code)]
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &format!("-{pid}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 }

@@ -66,8 +66,8 @@ def guard():
     r = scrape(shell.url, *AUTO, "--public-only"); check("--public-only: a page on this machine is not loaded", r.returncode == 1 and "BLOCKED_TARGET" in r.stdout, r.stdout)
 def endless():
     s = Site({"/": app(write() + "setInterval(()=>fetch('/poll'),100)"), "/poll": "x"})
-    r = scrape(s.url, *AUTO); check("a page that never stops asking is read all the same", "Made here" in r.md and r.took < 20, (r.took, r.stdout[:300]))
-    s = Site({"/": app("while(true){}")}); r = scrape(s.url, *AUTO, "--timeout", "3000"); check("a page that hangs ends in time, with a word about it", r.returncode == 0 and "could not be loaded in a browser" in r.stdout and r.took < 15, (r.took, r.stdout[:400]))
+    r = scrape(s.url, *AUTO); check("a page that never stops asking is read all the same", "Made here" in r.md and r.took < 29, (r.took, r.stdout[:300]))
+    s = Site({"/": app("while(true){}")}); r = scrape(s.url, *AUTO, "--timeout", "3000"); check("a page that hangs ends in time, with a word about it", r.returncode == 0 and "could not be loaded in a browser" in r.stdout and r.took < 25, (r.took, r.stdout[:400]))
 def odd():
     s = Site({"/": app("alert('hi');confirm('x');" + write()), "/close": app("window.close();" + write()), "/new": app("window.open('/');" + write())})
     for p in s.pages: r = scrape(s.url + p, *AUTO); check(f"a page with dialogs or windows: {p}", "Made here" in r.md, r.stdout[:300])
@@ -86,8 +86,10 @@ def ends():
     own = tempfile.mkdtemp(dir=TMP); p = subprocess.Popen([NEWSCRAWLER, "scrape", s.url, *AUTO], env=ENV | {"TMPDIR": own}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); t = time.time()
     while time.time() - t < 15 and "/slow" not in s.paths(): time.sleep(0.1)
     some = len(mine()); p.send_signal(signal.SIGKILL); p.wait(); t = time.time()
-    while time.time() - t < 10 and mine(): time.sleep(0.1)
+    while time.time() - t < 30 and mine(): time.sleep(0.1)
     check("the browser ends when the program is killed", some > 0 and not mine(), (some, mine()))
+    while time.time() - t < 30 and os.listdir(own): time.sleep(0.1)
+    check("nothing stays behind then either", os.listdir(own) == [], os.listdir(own))
     own = tempfile.mkdtemp(dir=TMP); r = scrape(shell.url, *AUTO, env={"TMPDIR": own}); t = time.time()
     # Its helpers end a moment after it.
     while time.time() - t < 5 and mine(): time.sleep(0.1)

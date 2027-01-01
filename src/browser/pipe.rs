@@ -1,7 +1,7 @@
 //! A browser that runs, and the talk with it: JSON over two pipes (the Chrome DevTools Protocol), which
 //! nobody else can reach. When the pipes close, because this program ended, the browser ends too.
 
-use crate::workdir::WorkDir;
+use crate::workdir::{GroupKill, WorkDir};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,6 +15,11 @@ use tokio::sync::{mpsc, oneshot};
 
 /// A message that is longer ends the browser: no page is worth that much memory.
 const MESSAGE_MAX: usize = 128 << 20;
+/// It usually quits in half a second, but takes several when the computer is busy.
+const QUITS_MAX: Duration = Duration::from_secs(10);
+/// Starts the browser, which reads from file 3 and writes to file 4, and removes its profile after it. The
+/// shell does that, as this program may have been killed by then.
+const SCRIPT: &str = r#"dir=$1; shift; "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1; exec <&- >&-; rm -rf -- "$dir""#;
 
 type Answer = Result<Value, String>;
 
@@ -50,12 +55,11 @@ pub struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        for _ in 0..100 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        // One that is killed leaves files behind, so it is asked first.
+        drop(self.send("", "Browser.close", &json!({})));
+        if !self.ends_within(QUITS_MAX) {
+            drop(GroupKill(self.child.id()));
+            self.ends_within(QUITS_MAX);
         }
     }
 }
@@ -87,9 +91,9 @@ const HOW: [&str; 18] = [
 impl Running {
     pub fn start(program: &Path) -> Result<Running, String> {
         let profile = WorkDir::create("browser")?;
-        // The browser reads from file 3 and writes to file 4.
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1"#, "sh"]).arg(program).args(HOW);
+        // In a group of its own, Ctrl-C does not reach the shell before it is done.
+        c.process_group(0).args(["-c", SCRIPT, "sh"]).arg(&profile.0).arg(program).args(HOW);
         c.arg(format!("--user-data-dir={}", profile.0.display())).arg("about:blank");
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let mut child = c.spawn().map_err(|e| crate::text::why(&e))?;
@@ -105,6 +109,17 @@ impl Running {
         let shared = Arc::new(Shared { waiting: Mutex::default(), gone: AtomicBool::new(false) });
         tokio::spawn(listen(stdout, shared.clone()));
         Ok(Running { shared, to, next: AtomicU64::new(1), child, _profile: profile })
+    }
+
+    fn ends_within(&mut self, time: Duration) -> bool {
+        let end = std::time::Instant::now() + time;
+        while matches!(self.child.try_wait(), Ok(None)) {
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     pub fn is_gone(&self) -> bool {
