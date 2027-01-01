@@ -257,18 +257,21 @@ def deadlines():
 def crawls():
     def talk(c, request):
         path = request.split()[1].decode()
-        body = HELLO + "".join(f'<a href="/p{i}">{i}</a>' for i in range(20)) if path[:2] in ("/", "/p") else "no"
+        body = HELLO + "".join(f'<a href="/p{i}">{i}</a>' for i in range(links)) if path[:2] in ("/", "/p") else "no"
         c.sendall(page(body, "", "200 OK" if path == "/" or path[:2] == "/p" else "404 Not Found"))
     def crawl(name, **how):
         s = Site(talk, **how)
-        r = json.loads(run("crawl", s.url + "/", "--limit", "20").stdout)
-        check(f"crawls: every page is read{name}", r.get("total") == 20 and all("hello there" in p["markdown"] for p in r["data"]), str(r)[:300])
+        r = json.loads(run("crawl", s.url + "/", "--limit", str(links)).stdout)
+        check(f"crawls: every page is read{name}", r.get("total") == links and all("hello there" in p["markdown"] for p in r["data"]), str(r)[:300])
         return s
+    links = 20
     # The HTTP package may open a connection while it waits for one that is in use, so the limits leave room for some.
     s = crawl("")
     check("crawls: the site is not asked for TLS 1.3 each time", s.greeted - len(s.asked) <= 12, (s.greeted, len(s.asked)))
+    # Those stay as well. A busy computer opens up to 70 or so for 200 pages; without reuse it would be one each.
+    links = 200
     s = crawl(" over connections that stay", stays=True)
-    check("crawls: a connection that stays is used again", len(s.spoke) <= 16 and len(s.asked) >= 20, (s.greeted, len(s.spoke), len(s.asked)))
+    check("crawls: a connection that stays is used again", len(s.spoke) <= 120 and len(s.asked) >= 200, (s.greeted, len(s.spoke), len(s.asked)))
     old, new = context(), context(newest=ssl.TLSVersion.TLSv1_3)
     s = crawl(" when servers with TLS 1.3 and without it take turns", ctx=lambda n: (old, new)[n % 2])
     s = crawl(" when it is all but one of them", ctx=lambda n: (old, new, new)[n % 3])
