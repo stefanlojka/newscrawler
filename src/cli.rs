@@ -2,10 +2,11 @@
 
 use crate::api::{self, Call, Fields, JobCall, Reply, Request};
 use crate::args::{Args, has_control};
+use crate::browser::{Browser, When};
 use crate::cloud::{Cloud, CloudCfg, text_at};
 use crate::crawl::{CrawlOutcome, CrawlPage, file_name_for, run_crawl, run_map};
 use crate::documents::Converter;
-use crate::fetch::{VERSION, Web};
+use crate::fetch::{UA, VERSION, Web};
 use crate::folder::{Folder, Shelf, page_text};
 use crate::known::Known;
 use crate::login::{cmd_login, login_path, open_browser};
@@ -70,6 +71,9 @@ on Firecrawl cloud:
 
 scrape, crawl, map and mcp reach this machine and its network unless --public-only is given;
 serve does not unless --allow-private is. --user-agent TEXT replaces newscrawler's own.
+
+--browser auto loads pages that build their content with JavaScript in the Chrome, Edge, Brave or
+Chromium on this machine, and --browser always loads every page there. Without it, none is used.
 
 --ca-file FILE (repeatable; also NEWSCRAWLER_CA_FILE=a.pem:b.pem, with ; instead of : on Windows) adds
 certificate authorities to the trusted ones, for servers that send an incomplete chain.
@@ -223,8 +227,10 @@ async fn cmd_crawl(a: &Args, tools: &Tools) -> u8 {
     let late = shelf.is_none();
     let mut tools = tools.clone();
     let folder = shelf.as_ref().map(|s| s.at.clone());
+    // Pages from a browser are not those without one.
+    let made_by = if tools.browser.is_some() { format!("{}\n--browser {}", a.user_agent, a.browser.unwrap_or_default().name()) } else { a.user_agent.clone() };
     if let Some(at) = folder.as_ref().filter(|_| a.update) {
-        match Known::open(at.known(), crawl.page_spec(), &a.user_agent) {
+        match Known::open(at.known(), crawl.page_spec(), &made_by) {
             Ok(k) => tools.known = Some(Arc::new(k)),
             Err(why) => eprintln!("warning: {why}. So every page is fetched whole."),
         }
@@ -475,8 +481,8 @@ fn with_environment(a: &mut Args) {
             a.reject("FIRECRAWL_LOCAL_USER_AGENT: control characters cannot be sent");
         }
     }
-    if a.browser.is_empty() {
-        a.set_browser("FIRECRAWL_LOCAL_BROWSER", &env("FIRECRAWL_LOCAL_BROWSER").unwrap_or_else(|| "auto".into()));
+    if a.browser.is_none() {
+        a.set_browser("FIRECRAWL_LOCAL_BROWSER", &env("FIRECRAWL_LOCAL_BROWSER").unwrap_or_else(|| "never".into()));
     }
     let allows = env("FIRECRAWL_LOCAL_ALLOW_PRIVATE").unwrap_or_default().to_lowercase();
     a.allow_private |= !matches!(allows.as_str(), "" | "0" | "f" | "false" | "n" | "no" | "off");
@@ -519,9 +525,6 @@ fn trust_of(a: &Args) -> Result<Trust, String> {
 }
 
 async fn run(a: Args, trust: Trust) -> u8 {
-    if a.browser == "always" {
-        eprintln!("warning: --browser always: newscrawler does not run a browser");
-    }
     for f in a.idle_flags() {
         eprintln!("warning: {f} does nothing for newscrawler {}", a.cmd);
     }
@@ -532,7 +535,11 @@ async fn run(a: Args, trust: Trust) -> u8 {
     let names = Arc::new(Names::default());
     let net = |open, strict| Net::new(NetConfig::new(open, strict, trust.clone()), names.clone());
     let agent = Some(a.user_agent.clone()).filter(|u| !u.is_empty());
-    let tools = Tools { web: Arc::new(Web::new(net(open, false), agent)), converter: Converter::default(), known: None };
+    let pages = Arc::new(net(open, false));
+    let when = a.browser.unwrap_or_default();
+    let same = agent.clone().unwrap_or_else(|| UA.into());
+    let browser = (when != When::Never).then(|| Arc::new(Browser::new(when, pages.clone(), same)));
+    let tools = Tools { web: Arc::new(Web::new(pages, agent)), converter: Converter::default(), known: None, browser };
     // FIRECRAWL_API_URL may be on this machine, whatever pages may be read.
     let cloud = Arc::new(Cloud::new(CloudCfg::from_env(), net(true, true), login_path()));
     match a.cmd.as_str() {

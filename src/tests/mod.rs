@@ -138,7 +138,7 @@ impl Site {
     }
 
     pub fn tools(&self) -> Tools {
-        Tools { web: Arc::new(Web::new(self.net(), None)), converter: Converter::default(), known: None }
+        Tools { web: Arc::new(Web::new(Arc::new(self.net()), None)), converter: Converter::default(), known: None, browser: None }
     }
 
     /// The cloud is the same site.

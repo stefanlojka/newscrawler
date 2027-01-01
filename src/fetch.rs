@@ -6,11 +6,13 @@ use crate::charset;
 use crate::net::{Names, Net, NetError, Request, Response};
 use reqwest::Method;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const UA: &str = concat!(
+/// The User-Agent, unless the caller has another.
+pub const UA: &str = concat!(
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Newscrawler/",
     env!("CARGO_PKG_VERSION")
 );
@@ -24,7 +26,7 @@ pub type Headers = [(String, String)];
 
 /// The program's way to sites.
 pub struct Web {
-    net: Net,
+    net: Arc<Net>,
     /// The caller's User-Agent, in place of this program's own.
     agent: Option<String>,
 }
@@ -43,7 +45,7 @@ pub fn left_until(deadline: Instant) -> Duration {
 pub const HOPS_MAX: usize = 10;
 
 impl Web {
-    pub fn new(net: Net, agent: Option<String>) -> Web {
+    pub fn new(net: Arc<Net>, agent: Option<String>) -> Web {
         Web { net, agent }
     }
 

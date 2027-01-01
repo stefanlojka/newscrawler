@@ -144,6 +144,9 @@ pub struct Page {
     /// Whether no page of this document has text that the host can read, as in a scan. Another engine
     /// may do better. It is not written with the document.
     pub unread: bool,
+    /// Whether it is a web page that builds its content with JavaScript, which did not run. It is not
+    /// written with the document either.
+    pub scripted: bool,
     pub warnings: Vec<String>,
 }
 
@@ -163,6 +166,7 @@ impl Default for Page {
             metadata: Fields::default(),
             blocked: false,
             unread: false,
+            scripted: false,
             warnings: vec![],
         }
     }

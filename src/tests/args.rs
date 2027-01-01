@@ -10,7 +10,7 @@ fn flags_are_read_before_the_command_as_well_as_after_it() {
         let a = parse(&argv);
         assert_eq!((a.bad.as_deref(), a.cmd.as_str(), a.targets[0].as_str(), a.idle_flags().len()), (None, "scrape", "https://e.com/", 0));
     }
-    assert_eq!(parse(&["scrape", "--browser=never", "https://e.com/"]).browser, "never");
+    assert_eq!(parse(&["scrape", "--browser=never", "https://e.com/"]).browser, Some(crate::browser::When::Never));
 }
 
 #[test]

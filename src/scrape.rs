@@ -1,6 +1,7 @@
 //! One page: fetch it, tell what it is, convert it, and hand refused pages to Firecrawl cloud.
 
 use crate::api::{self, Call, Fault, JobCall, Page, ScrapeSpec, Scraped};
+use crate::browser::{Asked, Browser, When};
 use crate::charset;
 use crate::cloud::{Cloud, text_at};
 use crate::documents::{Converter, Kind, Origin, kind_of, scrape_document, url_extension};
@@ -19,6 +20,8 @@ pub struct Tools {
     pub converter: Converter,
     /// The pages of an earlier crawl, to ask only whether they changed.
     pub known: Option<Arc<Known>>,
+    /// For pages that need JavaScript, if the user wants that.
+    pub browser: Option<Arc<Browser>>,
 }
 
 /// What came of one URL.
@@ -270,7 +273,8 @@ pub fn refresh_target(page: &str, base: &str) -> Option<String> {
 }
 
 const REFRESHES_MAX: usize = 3;
-const JS_WARNING: &str = "This page builds its content with JavaScript, so this result is probably incomplete. newscrawler does not run a browser.";
+const JS_WARNING: &str =
+    "This page builds its content with JavaScript, so this result is probably incomplete. With --browser auto, newscrawler loads such pages in Chrome.";
 
 /// How to go about a scrape. `follow` goes where redirects lead; without it the first one ends the
 /// scrape, as `Landing::moved`. `want_links` is for a crawl, whatever the formats. `named` says that
@@ -287,6 +291,9 @@ pub async fn scrape_local(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way:
     let mut away = !way.named;
     let mut pause = 0;
     let mut l = scrape_from(tools, url, spec, way, &mut away, &mut pause).await;
+    if let Some(b) = tools.browser.as_ref().filter(|b| wants_browser(b, &l)) {
+        l = in_browser(b, l, spec, way, away).await;
+    }
     l.pause_ms = pause;
     let kept: Vec<&str> = spec.headers.iter().filter(|(n, _)| away && api::is_private_header(n)).map(|(n, _)| n.as_str()).collect();
     if let Scraped::Page(p) = &mut l.got
@@ -296,6 +303,39 @@ pub async fn scrape_local(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way:
             .push(format!("These headers were not sent to this page, because it is on another site than the one you gave them for: {}.", kept.join(", ")));
     }
     l
+}
+
+/// Whether a page is to be loaded in the browser. One that refuses this program is not.
+fn wants_browser(b: &Browser, l: &Landing) -> bool {
+    let Scraped::Page(p) = &l.got else { return false };
+    let is_web = matches!(mime_of(&p.content_type).as_str(), "text/html" | "application/xhtml+xml");
+    (200..300).contains(&p.status) && !p.blocked && is_web && (p.scripted || b.when() == When::Always)
+}
+
+/// The page as the browser has it, or `l` when that is no better.
+async fn in_browser(b: &Browser, mut l: Landing, spec: &Arc<ScrapeSpec>, way: Way, away: bool) -> Landing {
+    let Scraped::Page(before) = &mut l.got else { return l };
+    let (timeout, wait) = (Duration::from_millis(spec.timeout_ms), Duration::from_millis(spec.wait_for_ms));
+    let asked = Asked { url: &before.url, headers: &spec.headers, named: !away, timeout, wait };
+    let r = match b.load(&asked).await {
+        Ok(r) => r,
+        Err(why) => {
+            before.warnings.push(format!("It could not be loaded in a browser: {why}."));
+            return l;
+        }
+    };
+    if !way.follow && api::canonical(&r.url) != api::canonical(&before.url) {
+        return Landing::moved(r.url);
+    }
+    let blank = Page { url: r.url, status: r.status, content_type: before.content_type.clone(), ..Page::default() };
+    let (spec, want_links) = (spec.clone(), way.want_links);
+    let made = tokio::task::spawn_blocking(move || conversion_of(&spec, want_links).ok().map(|how| scrape_html(r.html, blank, &spec, &how))).await;
+    let Ok(Some(mut new)) = made else { return l };
+    if let Scraped::Page(p) = &mut new.got {
+        p.warnings.retain(|w| w != JS_WARNING);
+        p.extra = std::mem::take(&mut before.extra);
+    }
+    new
 }
 
 /// What a response turned out to be.
@@ -335,7 +375,8 @@ async fn scrape_from(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way: Way,
         }
         let stamp = known.and_then(|_| Stamp::of(&r));
         let kept = |l: Landing| {
-            if let Some(k) = known {
+            // What a browser makes of it may change while the page stays the same.
+            if let Some(k) = known.filter(|_| !tools.browser.as_ref().is_some_and(|b| wants_browser(b, &l))) {
                 k.keep(url, stamp, way.want_links, &l);
             }
             l
@@ -454,6 +495,7 @@ pub(crate) fn scrape_html(text: String, blank: Page, spec: &ScrapeSpec, how: &Co
         p.blocked = true;
         p.warnings.push(format!("This site did not serve the page to this machine (status {status}), so the content is missing or is a bot check."));
     } else if (200..400).contains(&status) && (how.include.is_empty() || missing) && !c.plain && needs_browser(&text, if c.whole { "" } else { seen }) {
+        p.scripted = true;
         p.warnings.push(JS_WARNING.into());
     }
     if missing {

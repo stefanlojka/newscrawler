@@ -1,6 +1,7 @@
 //! The command line.
 
 use crate::api::{self, Fields};
+use crate::browser::When;
 use crate::news::Wish;
 use crate::serve::ServeConfig;
 
@@ -58,8 +59,8 @@ pub struct Args {
     pub open: bool,
     pub llm: Option<bool>,
     pub llm_command: Option<String>,
-    /// When Local would use its browser: auto, never or always.
-    pub browser: String,
+    /// Which pages are loaded in a browser, if that was said.
+    pub browser: Option<When>,
     /// What is wrong with the command, if anything.
     pub bad: Option<String>,
 }
@@ -114,7 +115,7 @@ impl Default for Args {
             open: false,
             llm: None,
             llm_command: None,
-            browser: String::new(),
+            browser: None,
             bad: None,
         }
     }
@@ -187,10 +188,9 @@ impl Args {
         text.parse().unwrap_or(max).min(max)
     }
 
-    /// newscrawler has no browser, so only `always` asks for something it can't do.
     pub fn set_browser(&mut self, from: &str, v: &str) {
-        self.browser = v.to_lowercase();
-        if !matches!(self.browser.as_str(), "auto" | "never" | "off" | "always") {
+        self.browser = When::named(v);
+        if self.browser.is_none() {
             self.reject(format!("{from} must be auto, never or always, not '{v}'"));
         }
     }

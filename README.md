@@ -140,6 +140,8 @@ newscrawler crawl https://docs.firecrawl.dev --limit 100 --out docs --update   #
 newscrawler crawl https://docs.firecrawl.dev --limit 1000 --out docs --concurrency auto   # as fast as the site takes well
 newscrawler map https://docs.firecrawl.dev --search scrape
 
+newscrawler scrape https://quotes.toscrape.com/js/ --markdown --browser auto   # a page that needs JavaScript
+
 newscrawler serve --port 3002      # the Firecrawl v2 API on 127.0.0.1, for its SDKs
 newscrawler init --dry-run         # what it would add to Claude Code, Cursor, Codex and others
 newscrawler mcp                    # the MCP server that `newscrawler init` sets up
@@ -150,6 +152,14 @@ newscrawler search "rust web crawler"                             # on Firecrawl
 **`--update`** keeps what it knows of each page in a hidden file in the folder. From the second time on it asks the site only whether a page has changed, and an unchanged one is not sent or converted again. Sites that don't tell versions apart are fetched whole. When a page gets another number, its old file is removed. Files of pages that the site has no more stay. A crawl with other page options, or with another version of newscrawler, starts anew.
 
 **`--concurrency auto`** starts with 8 pages at once, and goes up to 32 while that is faster. When a site refuses, it asks for fewer at once. If that does not help, the site counts the pages in a time: then newscrawler finds out how many it allows, and stays just below. It waits up to 5 minutes in all for that.
+
+**`--browser auto`** loads pages that build their content with JavaScript a second time, in the Chrome, Edge, Brave or Chromium that is installed on your Mac or Linux computer. `--browser always` does so with every page. Without it, such a page comes with a warning. `NEWSCRAWLER_BROWSER` names another program. Good to know:
+
+- It opens no window, and has an empty profile of its own: no site sees your logins, history or extensions.
+- A page also fetches scripts and data from other addresses, as in any browser. Pictures, videos and fonts are left out. robots.txt and `--delay` count for the pages, not for what they fetch.
+- It takes longer, and more memory: 4 pages are open at once at most.
+- Pages that refuse automated visitors are not tried again in the browser.
+- The browser trusts your system's certificate authorities, not those of `--ca-file`.
 
 `newscrawler help` lists every flag. It exits with 0 when all went well, 1 when something failed and 2 when the command line makes no sense. Apart from the program's name, the commands, flags, API and files are the original's, so its [guide](https://github.com/firecrawl/firecrawl-blood/blob/main/GUIDE.md) applies, except for what is listed under [Differences](#differences).
 
@@ -170,6 +180,7 @@ Addresses that only your machine or network knows are never sent. An API key goe
 - `crawl` and `map` obey robots.txt, and wait when a site asks for it, unless you pass `--ignore-robots`.
 - `today` and `topic` read public addresses only, unless you pass `--allow-private`. Claude Code gets no tools there except a web search for `topic`, so a page can't make it do anything. What an LLM command of your own may do is up to you.
 - `scrape`, `crawl`, `map` and `mcp` can reach your own network. `--public-only` turns that off. `serve` can't, unless you pass `--allow-private`.
+- With `--browser`, scripts of a page run in the browser's sandbox. All of the browser's connections go through newscrawler, and a page from the internet can't reach your own network with them, even where newscrawler itself can.
 - Addresses of cloud metadata services are always refused.
 - `serve` listens on 127.0.0.1. For another address it asks for a `--token`.
 - Markdown from a page is still untrusted. Sanitize it before you render it.
@@ -194,10 +205,11 @@ What you may notice:
 - **PDF and Office files can come out differently** in headings, tables and spacing. A line that is alone in a PDF becomes a heading.
 - **Sites see `Newscrawler`**, not `FirecrawlBlood`, and a robots.txt group for `newscrawler` is the one that counts. Without one, groups for Firecrawl's crawlers can still forbid pages, but not allow them.
 - **Error texts of the network** have other words. The codes are the same.
+- **A browser is used only if you ask for it**, as described above, and not at all on Windows.
 - **`today`, `topic`, `crawl --update` and `crawl --concurrency auto`** are new.
 - The HTML cleaning and Markdown rules are ported one by one, with their tests.
 
-There is no JavaScript rendering and no OCR, as in the original. Sites see `Newscrawler/0.8.0` at the end of the User-Agent; `--user-agent` changes it.
+There is no OCR, as in the original. Sites see `Newscrawler/0.8.0` at the end of the User-Agent; `--user-agent` changes it.
 
 ## Tests
 
@@ -206,7 +218,7 @@ cargo test                                               # no network needed
 python3 tests/live/crawl_hostile.py target/release/newscrawler   # and the others in tests/live: the program against sites on this machine
 ```
 
-`tests/live` has the original's scripts, `news_live.py` for `today` and `topic`, which asks no real site and no Claude, `crawl_update.py` for `--update`, and `crawl_auto.py` for `--concurrency auto`. These expectations were changed:
+`tests/live` has the original's scripts, `news_live.py` for `today` and `topic`, which asks no real site and no Claude, `crawl_update.py` for `--update`, `crawl_auto.py` for `--concurrency auto`, and `browser_live.py` for `--browser`, which needs Chrome. These expectations were changed:
 
 - `headers_hostile` and `cloud_hostile`: the case of header names, which has no meaning in HTTP. `cloud_hostile` also expects `Newscrawler` in the User-Agent.
 - `tls12_hostile`: TLS 1.2 also works without `--tls12`, and a crawl may open a few more connections.

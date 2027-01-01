@@ -3,6 +3,7 @@
 use super::article::{clean_url, cut};
 use super::settings::Llm;
 use crate::text::{env, one_line, why};
+use crate::workdir::WorkDir;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -144,35 +145,6 @@ struct Printed {
     fine: bool,
 }
 
-/// An empty private directory (mode `0700` on Unix) so LLM subprocesses neither read project
-/// instructions from the caller's cwd nor pick up attacker-placed files from a shared `/tmp`.
-struct WorkDir(PathBuf);
-
-impl WorkDir {
-    fn create() -> Result<WorkDir, String> {
-        let base = std::env::temp_dir();
-        for _ in 0..8 {
-            let suffix = u64::from_ne_bytes(crate::login::random());
-            let dir = base.join(format!("newscrawler-llm-{suffix:016x}"));
-            let mut b = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-            match b.create(&dir) {
-                Ok(()) => return Ok(WorkDir(dir)),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(why(&e)),
-            }
-        }
-        Err("could not create a temporary working directory".into())
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Kills the entire Unix process group if dropped before the child finishes (prevents orphaned
 /// grandchild processes spawned by `/bin/sh -c` on timeout).
 #[cfg(unix)]
@@ -196,7 +168,8 @@ impl Drop for GroupKill {
 
 /// Runs a program that gets `given` on its standard input, bounding captured output to `OUTPUT_MAX`.
 async fn run(mut c: Command, given: &str, patience: Duration) -> Result<Printed, String> {
-    let dir = WorkDir::create()?;
+    // Empty and private, so that it finds no instructions there, neither of a project nor of a stranger.
+    let dir = WorkDir::create("llm")?;
     // Not in a project, whose instructions are about something else.
     c.current_dir(&dir.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]

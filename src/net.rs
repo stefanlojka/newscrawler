@@ -1,7 +1,7 @@
 //! The way out to the network: name lookups with the guard against link-local and metadata
 //! addresses, certificates, and one HTTP request at a time.
 
-use crate::addresses::{is_private, never_reachable};
+use crate::addresses::{is_private, never_reachable, stands_for_public};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
@@ -13,6 +13,32 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
+
+/// Which addresses a connection may go to. Every connection is held to this, and nothing else says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reach {
+    Public,
+    /// Public ones, and those that some networks give for a public name.
+    Outside,
+    /// Private ones too.
+    All,
+}
+
+impl Reach {
+    fn of(open: bool) -> Reach {
+        if open { Reach::All } else { Reach::Public }
+    }
+
+    /// `looked_up` says that the address was found for a name, and not given itself.
+    fn allows(self, ip: IpAddr, looked_up: bool) -> bool {
+        !never_reachable(ip)
+            && match self {
+                Reach::Public => !is_private(ip),
+                Reach::Outside => !is_private(ip) || (looked_up && stands_for_public(ip)),
+                Reach::All => true,
+            }
+    }
+}
 
 /// How a request failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +116,7 @@ impl Names {
         if all.is_empty() {
             return Err(NetError::Connect(format!("no address for {host}")));
         }
-        let kept: Vec<IpAddr> = all.into_iter().filter(|a| !never_reachable(*a)).collect();
+        let kept: Vec<IpAddr> = all.into_iter().filter(|a| Reach::All.allows(*a, true)).collect();
         if kept.is_empty() {
             return Err(NetError::Private(host.to_owned()));
         }
@@ -120,7 +146,7 @@ impl Resolve for Guarded {
         let route = self.route;
         Box::pin(async move {
             let mut found = names.lookup(name.as_str()).await?;
-            found.retain(|a| open || !is_private(*a));
+            found.retain(|a| Reach::of(open).allows(*a, true));
             if found.is_empty() {
                 return Err(NetError::Private(name.as_str().to_owned()).into());
             }
@@ -332,6 +358,31 @@ impl Net {
         Net { config, names, first, second: OnceLock::new() }
     }
 
+    /// Whether private addresses may be reached.
+    pub fn is_open(&self) -> bool {
+        self.config.open
+    }
+
+    /// A connection to `host` for someone else's requests, by the same rules as this program's own. They
+    /// reach private addresses only with `open`.
+    pub async fn dial(&self, host: &str, port: u16, open: bool) -> Result<tokio::net::TcpStream, NetError> {
+        let reach = if self.config.open && !open { Reach::Outside } else { Reach::of(self.config.open) };
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let (mut found, looked_up) = match bare.parse::<IpAddr>() {
+            Ok(ip) => (vec![ip], false),
+            Err(_) => (self.names.lookup(bare).await?, true),
+        };
+        found.retain(|a| reach.allows(*a, looked_up));
+        let mut last = NetError::Private(host.to_owned());
+        for ip in found {
+            match tokio::net::TcpStream::connect((ip, port)).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = NetError::Connect(e.to_string()),
+            }
+        }
+        Err(last)
+    }
+
     pub fn names(&self) -> &Names {
         &self.names
     }
@@ -388,7 +439,7 @@ impl Net {
             Some(Host::Ipv6(a)) => Some(IpAddr::V6(a)),
             _ => None,
         };
-        if ip.is_some_and(|ip| never_reachable(ip) || (!self.config.open && is_private(ip))) {
+        if ip.is_some_and(|ip| !Reach::of(self.config.open).allows(ip, false)) {
             return Err(NetError::Private(url.host_str().unwrap_or_default().to_owned()));
         }
         let client = if fresh { clients.fresh.get_or_init(|| client(&self.config, &self.names, clients.tls.clone(), 0)) } else { &clients.keeping };

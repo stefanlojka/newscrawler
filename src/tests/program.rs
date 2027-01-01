@@ -135,7 +135,7 @@ async fn while_private_addresses_are_closed_no_name_and_no_redirect_leads_there(
     let site = Site::new(|a| if a.path == "/to" { reply(302, "").with("Location", "http://10.0.0.8/") } else { reply(200, "<p>in</p>") }).await;
     let names = Names { fixed: Some(names), ..Names::default() };
     let net = Net::new(NetConfig { route: Some(site.at), ..NetConfig::new(false, false, Trust::default()) }, Arc::new(names));
-    let web = Web::new(net, None);
+    let web = Web::new(Arc::new(net), None);
     let code = async |u: &str| web.fetch(u, std::time::Duration::from_secs(5)).await.map(|r| r.status).map_err(|e| crate::fetch::fault_of(&e).code);
     assert_eq!(code("http://e.com/").await, Ok(200));
     for u in ["http://wiki.example.com/", "http://metadata.example.com/", "http://10.0.0.8/", "http://[::1]/", "http://2130706433/", "http://e.com/to"] {

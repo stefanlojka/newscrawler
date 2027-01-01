@@ -3,6 +3,7 @@
 pub mod addresses;
 pub mod api;
 pub mod args;
+pub mod browser;
 pub mod charset;
 pub mod cli;
 pub mod cloud;
@@ -20,6 +21,7 @@ pub mod private;
 pub mod scrape;
 pub mod serve;
 pub mod text;
+pub mod workdir;
 
 #[cfg(test)]
 mod tests;
