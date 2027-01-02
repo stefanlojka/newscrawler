@@ -165,7 +165,7 @@ impl<H: Host> Session<H> {
                 let code = text_at(&v, "code");
                 (error, if code.is_empty() { status_code(r.status) } else { code.into() })
             });
-            let done = if too_many { Err(("The site says that there are too many requests (HTTP 429).".into(), "HTTP_ERROR".into())) } else { done };
+            let done = if too_many { Err((crate::api::TOO_MANY.into(), "HTTP_ERROR".into())) } else { done };
             self.book().land(&job, done, wall_ms());
             self.pump_batches();
         })

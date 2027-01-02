@@ -34,7 +34,23 @@ def J(s):
     try: return json.loads(s)
     except ValueError: return {}
 
+def limited(each_s, n):
+    """A site that gives `each_s` pages a second."""
+    has, last, lock = [float(each_s)], [time.time()], threading.Lock()
+    def page(p):
+        with lock:
+            t = time.time(); has[0] = min(each_s, has[0] + (t - last[0]) * each_s); last[0] = t
+            if p.startswith("/never"): return 429, {"Retry-After": "3600"}, "too many"
+            if has[0] < 1: return 429, {}, "too many"
+            has[0] -= 1
+        time.sleep(0.05); return "<main><h1>Page</h1>" + ("".join(f'<a href="/p{i}">x</a>' for i in range(1, n)) if p == "/" else f"<p>{p}</p>") + "</main>"
+    return Site(page)
+
 # scrape
+s, free, never = limited(10, 0), Site(slow), limited(10, 0); asked = [u for i in range(30) for u in [f"{s.url}/p{i}", f"{free.url}/p{i}"] + ([f"{never.url}/never{i}"] if i < 6 else [])]
+r = cli("scrape", *asked); v = J(r.stdout); good = [d for d in v if d["success"]]; last = lambda x: max(t for t, _, _ in x.log)
+check("scrape: several pages wait for a site that says too many requests, and for no other, and come in order", r.returncode == 1 and len(v) == len(asked) and [d["data"]["metadata"]["sourceURL"] for d in good] == [u for u in asked if "/never" not in u] and all(d["data"]["metadata"]["statusCode"] == 200 for d in good) and [d["url"] for d in v if not d["success"]] == [u for u in asked if "/never" in u] and len(s.paths()) < 60 and len(never.paths()) == 6 and last(free) + 1 < last(s), (r.returncode, len(v), len(good), len(s.paths()), never.paths(), last(s) - last(free), r.stderr[-300:]))
+r = cli("scrape", never.url + "/never"); check("scrape: of one page the answer is shown at once", r.took < 2 and J(r.stdout)["data"]["metadata"]["statusCode"] == 429, (r.took, r.stdout))
 s = Site(slow); r = cli("scrape", *[f"{s.url}/slow{i}" for i in range(8)]); v = J(r.stdout); check("scrape: eight URLs at once, answered in order", r.returncode == 0 and r.took < 2.5 and [d["data"]["metadata"]["title"] for d in v] == [f"/slow{i}" for i in range(8)], (r.took, r.stdout[:300]))
 r = cli("scrape", s.url + "/a", "http://127.0.0.1:1/", s.url + "/b"); v = J(r.stdout); check("scrape: one of several fails", r.returncode == 1 and [d["success"] for d in v] == [True, False, True] and v[1]["code"] == "FETCH_FAILED" and v[1]["url"] == "http://127.0.0.1:1/", r.stdout[:400])
 s.log.clear(); r = cli("scrape", s.url + "/h", "-H", "X-One: 1", "--header", "accept-language: de", "--header", "Host: evil.example"); h = s.log[0][2]; check("scrape: headers reach the site, and cannot change where it goes", h.get("X-One") == "1" and h.get("accept-language", h.get("Accept-Language")) == "de" and "evil" not in str(h), h)
@@ -101,15 +117,6 @@ try:
     check("serve: a batch says what became of every URL", a.get("invalidURLs") == ["nonsense://"] and d["status"] == "completed" and sorted((x["metadata"]["sourceURL"], x["metadata"]["statusCode"]) for x in d["data"]) == [(tree.url + "/docs/a", 200), (tree.url + "/gone", 404)] and [x["url"] for x in e["errors"]] == ["http://127.0.0.1:1/"], (a, str(d)[:300], e))
     ids = [ask("POST", "/v2/crawl", {"url": tree.url + "/", "limit": 5})[1].get("id") for _ in range(60)]; done = [finish(f"/v2/crawl/{i}")[1] for i in ids]; check("serve: 60 crawls at once", len(set(ids)) == 60 and all(d["status"] == "completed" and len(d["data"]) == 5 for d in done), [str(d)[:100] for d in done if d.get("status") != "completed"][:3])
     s = Site(slow); st, a = ask("POST", "/v2/crawl", {"url": s.url + "/slow", "delay": 5}); time.sleep(0.2); st, act = ask("GET", "/v2/crawl/active"); st1, c = ask("DELETE", f"/v2/crawl/{a['id']}"); st2, d = ask("GET", f"/v2/crawl/{a['id']}"); st3, again = ask("DELETE", f"/v2/crawl/{a['id']}"); n = len(s.log); time.sleep(1); check("serve: a crawl that is stopped stays stopped", a["id"] in str(act) and st1 == 200 and d["status"] == "cancelled" and len(s.log) == n and (st3, again.get("status")) == (200, "cancelled"), (act, c, d, st3, again))
-    def limited(each_s, n):
-        has, last, lock = [float(each_s)], [time.time()], threading.Lock()
-        def page(p):
-            with lock:
-                t = time.time(); has[0] = min(each_s, has[0] + (t - last[0]) * each_s); last[0] = t
-                if has[0] < 1: return 429, {}, "too many"
-                has[0] -= 1
-            time.sleep(0.05); return "<main><h1>Page</h1>" + ("".join(f'<a href="/p{i}">x</a>' for i in range(1, n)) if p == "/" else f"<p>{p}</p>") + "</main>"
-        return Site(page)
     s = limited(10, 100); st, a = ask("POST", "/v2/crawl", {"url": s.url + "/", "limit": 100}); st, d = finish(f"/v2/crawl/{a['id']}", 60); got = len(s.paths())
     check("serve: a crawl gives way to a site that says too many requests, and loses no page", d["status"] == "completed" and d["completed"] == 100 and d["errors"] == [] and got < 150 and "pages a minute" in d.get("warning", "") and len(d["warning"]) < 900, (d["status"], d["completed"], d["errors"][:2], got, d.get("warning")))
     s, free = limited(10, 40), Site(slow); st, a = ask("POST", "/v2/batch/scrape", {"urls": [f"{x.url}/p{i}" for i in range(40) for x in (s, free)]}); st, d = finish(f"/v2/batch/scrape/{a['id']}", 60); last = lambda x: max(t for t, _, _ in x.log); got = len(s.paths())

@@ -10,6 +10,9 @@ use url::Url;
 /// Why a page of a site that is left alone did not come.
 pub const LEFT_ALONE: &str = "not fetched, because the site asks for a longer pause than newscrawler makes";
 
+/// Why a page did not come whose site refused it to the end.
+pub const TOO_MANY: &str = "The site says that there are too many requests (HTTP 429).";
+
 /// What to do now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Turn {

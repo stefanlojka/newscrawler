@@ -1,6 +1,6 @@
 //! The commands of `newscrawler`.
 
-use crate::api::{self, Call, Fields, JobCall, Reply, Request};
+use crate::api::{self, Call, Fault, Fields, JobCall, Reply, Request, Scraped, Sites, Turn};
 use crate::args::{Args, has_control};
 use crate::browser::{Browser, When};
 use crate::cloud::{Cloud, CloudCfg, text_at};
@@ -18,12 +18,13 @@ use crate::scrape::{Tools, read_call, scrape_page};
 use crate::serve::{api_config, cmd_serve};
 use crate::text::{env, one_line, why};
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HELP: &str = concat!(
     "newscrawler ",
@@ -123,35 +124,97 @@ struct Printed {
     markdown: String,
     warning: String,
     error: Option<String>,
+    /// What the site answered, and how long it asks to be left alone, in ms.
+    status: u16,
+    pause_ms: u64,
+}
+
+impl Printed {
+    fn failed(r: &Reply, url: &str) -> Printed {
+        Printed { json: refusal(r, url), error: Some(error_in(r)), ..Printed::default() }
+    }
 }
 
 async fn scrape_one(url: &str, a: &Args, c: &api::Config, tools: &Tools, cloud: &Cloud) -> Printed {
     let mut o = a.page_options();
     o.text("url", url);
+    let mut status = 0;
     let r = match call_of(c, "/v2/scrape", &o) {
         Call::Scrape { url: target, spec } => {
             let spec = Arc::new(spec);
-            api::scrape_reply(&target, &spec, &scrape_page(tools, cloud, &target, &spec).await)
+            let got = scrape_page(tools, cloud, &target, &spec).await;
+            if let Scraped::Page(p) = &got {
+                status = p.status;
+            }
+            api::scrape_reply(&target, &spec, &got)
         }
         Call::Reply(r) => r,
         _ => api::not_served("/v2/scrape"),
     };
     if r.status != 200 {
-        return Printed { json: refusal(&r, url), error: Some(error_in(&r)), ..Printed::default() };
+        return Printed::failed(&r, url);
     }
+    let pause_ms = r.pause_ms;
     if !a.markdown {
-        return Printed { json: r.body, ..Printed::default() };
+        return Printed { json: r.body, status, pause_ms, ..Printed::default() };
     }
     let v = json_of(&r.body);
     let d = v.get("data").unwrap_or(&Value::Null);
-    Printed { markdown: text_at(d, "markdown").into(), warning: text_at(d, "warning").into(), ..Printed::default() }
+    Printed { markdown: text_at(d, "markdown").into(), warning: text_at(d, "warning").into(), status, pause_ms, ..Printed::default() }
+}
+
+/// Scrapes several URLs, in their order. Each site has a pace of its own: one that says that there are too
+/// many requests is asked again, and the others do not wait for it.
+async fn scrape_all(a: &Args, c: &api::Config, tools: &Tools, cloud: &Cloud) -> Vec<Printed> {
+    let at_once = a.concurrency.unwrap_or(16).clamp(1, 64) as usize;
+    let started = Instant::now();
+    let now = || started.elapsed().as_millis() as u64;
+    let mut sites = Sites::new(at_once);
+    for (i, url) in a.targets.iter().enumerate() {
+        sites.add(i, &api::page_url(url).unwrap_or_default(), 0);
+    }
+    let failed = |i: usize, why: &str| Printed::failed(&api::fault_reply(&Fault::new("HTTP_ERROR", why)), &a.targets[i]);
+    let mut done: Vec<Printed> = a.targets.iter().map(|_| Printed::default()).collect();
+    let mut out = FuturesUnordered::new();
+    loop {
+        let mut rest = None;
+        while out.len() < at_once {
+            match sites.take(now()) {
+                Turn::Page(i) => out.push(async move { (i, scrape_one(&a.targets[i], a, c, tools, cloud).await) }),
+                Turn::Rest { until_ms } => {
+                    rest = Some(Duration::from_millis(until_ms.saturating_sub(now())));
+                    break;
+                }
+                Turn::Nothing => break,
+            }
+        }
+        tokio::select! {
+            Some((i, p)) = out.next(), if !out.is_empty() => {
+                if p.status != 429 && p.pause_ms == 0 {
+                    sites.came(i, now());
+                    done[i] = p;
+                    continue;
+                }
+                let r = sites.refused(i, p.pause_ms, now());
+                r.told.iter().for_each(|l| eprintln!("{}", one_line(l)));
+                r.left.into_iter().for_each(|k| done[k] = failed(k, api::LEFT_ALONE));
+                if !r.again {
+                    done[i] = if p.status == 429 { failed(i, api::TOO_MANY) } else { p };
+                }
+            }
+            () = tokio::time::sleep(rest.unwrap_or_default()), if rest.is_some() => {}
+            else => return done,
+        }
+    }
 }
 
 async fn cmd_scrape(a: &Args, tools: &Tools, cloud: &Cloud) -> u8 {
     let c = api_config();
-    let at_once = a.concurrency.unwrap_or(16).clamp(1, 64) as usize;
-    let all = a.targets.iter().map(|url| scrape_one(url, a, &c, tools, cloud));
-    let done: Vec<Printed> = futures_util::stream::iter(all).buffered(at_once).collect().await;
+    let done = match &a.targets[..] {
+        // Whoever asks for one page sees what the site answers, and at once.
+        [url] => vec![scrape_one(url, a, &c, tools, cloud).await],
+        _ => scrape_all(a, &c, tools, cloud).await,
+    };
     if a.markdown {
         for p in &done {
             if !p.warning.is_empty() {
