@@ -30,6 +30,14 @@ use {
 /// The most pages that are open at once: each takes the memory of a browser tab.
 #[cfg(unix)]
 const PAGES_MAX: usize = 4;
+
+/// How long it may take to start: on a busy computer that is long.
+#[cfg(unix)]
+const STARTS_MAX: Duration = Duration::from_secs(60);
+
+/// After so long a browser that did not start is tried again.
+#[cfg(unix)]
+const FAILED_FOR: Duration = Duration::from_secs(300);
 /// A page is done when it has asked for nothing for so long.
 #[cfg(unix)]
 const QUIET: Duration = Duration::from_millis(500);
@@ -118,6 +126,10 @@ fn places() -> Vec<PathBuf> {
     all
 }
 
+/// The browser that runs, or why it did not start, and when.
+#[cfg(unix)]
+type Started = Result<Arc<Open>, (String, Instant)>;
+
 pub struct Browser {
     when: When,
     #[cfg(unix)]
@@ -129,7 +141,7 @@ pub struct Browser {
     places: Semaphore,
     /// The browser, once a page needed it, or why there is none.
     #[cfg(unix)]
-    running: Mutex<Option<Result<Arc<Open>, String>>>,
+    running: Mutex<Option<Started>>,
 }
 
 /// The browser and its two ways to the network.
@@ -175,12 +187,12 @@ impl Browser {
         let mut r = self.running.lock().await;
         match &*r {
             Some(Ok(b)) if !b.browser.is_gone() => return Ok(b.clone()),
-            Some(Err(why)) => return Err(why.clone()),
+            Some(Err((why, at))) if at.elapsed() < FAILED_FOR => return Err(why.clone()),
             _ => {}
         }
         let made = self.start().await.map(Arc::new);
-        // One that ended is started again, but one that can't start would fail each time.
-        *r = Some(made.clone());
+        // One that ended is started again, but one that can't start would keep each page waiting.
+        *r = Some(made.clone().map_err(|why| (why, Instant::now())));
         made
     }
 
@@ -192,7 +204,7 @@ impl Browser {
         let failed = |why: String| format!("{} did not start: {why}", program.display());
         let browser = Running::start(&program).map_err(failed)?;
         let nothing = json!({});
-        match tokio::time::timeout(Duration::from_secs(20), browser.call("", "Browser.getVersion", &nothing)).await {
+        match tokio::time::timeout(STARTS_MAX, browser.call("", "Browser.getVersion", &nothing)).await {
             Ok(Ok(_)) => Ok(Open { browser, closed, open }),
             Ok(Err(why)) => Err(failed(why)),
             Err(_) => Err(failed("it does not answer".into())),

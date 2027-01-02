@@ -3,7 +3,7 @@
 
 Needs Chrome or one of its kin, and not Windows; without, it only checks what is said then.
 """
-import concurrent.futures, glob, http.server, json, os, signal, subprocess, sys, tempfile, threading, time
+import concurrent.futures, glob, http.server, json, os, shutil, signal, subprocess, sys, tempfile, threading, time
 from crawl_hostile import ENV, NEWSCRAWLER, check, results
 
 http.server.ThreadingHTTPServer.handle_error = lambda *a: None
@@ -28,7 +28,7 @@ class Site:
     def paths(self): return [p for p, _ in self.log]
     def sent(self, path, name): return [h.get(name) for p, h in self.log if p == path]
 
-def run(*a, env={}, timeout=60):
+def run(*a, env={}, timeout=120):
     t = time.time(); r = subprocess.run([NEWSCRAWLER, *a], capture_output=True, encoding="utf-8", errors="replace", env=ENV | env, timeout=timeout); r.took = time.time() - t; return r
 def scrape(url, *a, **k):
     r = run("scrape", url, *a, **k)
@@ -94,7 +94,14 @@ def ends():
     # Its helpers end a moment after it.
     while time.time() - t < 5 and mine(): time.sleep(0.1)
     check("nothing stays behind", "Made here" in r.md and os.listdir(own) == [] and not mine(), (os.listdir(own), mine(), r.took, r.stdout[:600], r.stderr[:200]))
-with concurrent.futures.ThreadPoolExecutor(4) as pool:
-    for f in [pool.submit(j) for j in (needed, always, asks, login, guard, endless, odd, crawls)]: f.result()
+def late():
+    """On a busy computer a browser takes long to start."""
+    names = ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"]; real = [p for n in names for b in ("/Applications", os.path.expanduser("~/Applications")) for p in [f"{b}/{n}.app/Contents/MacOS/{n}"] if os.path.isfile(p)]
+    real += [p for n in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser") for p in [shutil.which(n)] if p]
+    slow = os.path.join(TMP, "slow-browser")
+    with open(slow, "w") as f: f.write(f'#!/bin/sh\nsleep 22\nexec "{real[0]}" "$@"\n')
+    os.chmod(slow, 0o755); s = Site({"/": app(write())}); r = scrape(s.url, *AUTO, env={"NEWSCRAWLER_BROWSER": slow}); check("a browser that starts late is waited for", "Made here" in r.md and r.took > 22, (r.took, r.stdout[:500]))
+with concurrent.futures.ThreadPoolExecutor(5) as pool:
+    for f in [pool.submit(j) for j in (late, needed, always, asks, login, guard, endless, odd, crawls)]: f.result()
 ends()
 print(f"{sum(results)}/{len(results)} passed"); sys.exit(not all(results))
