@@ -86,7 +86,8 @@ jobs:
   # Homebrew reads the formula from main.
   formula:
     needs: publish
-    runs-on: macos-latest
+    # Not on a Mac: GitHub sometimes has none free, and then the formula stays at the last version.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
@@ -110,6 +111,7 @@ jobs:
           git diff --cached --quiet || git commit -m "Homebrew: newscrawler ${GITHUB_REF_NAME#v}"
       - name: Try it
         run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap stefanlojka/newscrawler "$PWD"
           brew install stefanlojka/newscrawler/newscrawler
           brew test stefanlojka/newscrawler/newscrawler
