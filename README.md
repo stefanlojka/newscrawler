@@ -82,7 +82,7 @@ Both print a report in English, as Markdown, with links to the articles. They ta
 
 - **Sources.** `today` reads the RSS feeds in `~/.config/newscrawler/sources.toml`, which it writes when it first runs. Change the sections and feeds there. `topic` searches the web with Claude Code, those feeds, and [GDELT](https://www.gdeltproject.org), a news archive. GDELT often refuses requests or is slow; the report says when its answer is missing.
 - **Links** are those of the articles that were found. An address that Claude writes itself is never one. The summaries are Claude's: follow the links before you rely on them.
-- **"headline only"** stands at articles whose text was not used, because of a paywall, a robots.txt that keeps this program out, a site that did not answer in time, or enough others. The BBC is such a site.
+- **"headline only"** stands at articles whose text was not used, because of a paywall, a robots.txt that keeps this program out, a site that did not answer in time, or enough others. The BBC keeps programs out, so it is not in the first list.
 - **What leaves your machine:** headlines and texts of the articles, and your topic, go to Claude or to the LLM you choose, unless it is off. Your topic, or words for it, also goes to GDELT. Nothing goes to Firecrawl Cloud.
 
 ### The website

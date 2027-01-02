@@ -19,7 +19,7 @@ pub const DEFAULT: &str = r#"# The feeds that `newscrawler today` reads, by sect
 # Delete this file to start again with the first list.
 
 [World]
-"BBC News" = "https://feeds.bbci.co.uk/news/world/rss.xml"
+"Euronews" = "https://www.euronews.com/rss?level=theme&name=news"
 "The Guardian" = "https://www.theguardian.com/world/rss"
 "Al Jazeera" = "https://www.aljazeera.com/xml/rss/all.xml"
 "PBS NewsHour" = "https://www.pbs.org/newshour/feeds/rss/headlines"
@@ -33,8 +33,8 @@ pub const DEFAULT: &str = r#"# The feeds that `newscrawler today` reads, by sect
 "Die Presse" = "https://www.diepresse.com/rss"
 
 ["Tech and business"]
-"BBC Business" = "https://feeds.bbci.co.uk/news/business/rss.xml"
-"BBC Technology" = "https://feeds.bbci.co.uk/news/technology/rss.xml"
+"CBS MoneyWatch" = "https://www.cbsnews.com/latest/rss/moneywatch"
+"Engadget" = "https://www.engadget.com/rss.xml"
 "Guardian Business" = "https://www.theguardian.com/uk/business/rss"
 "CNBC" = "https://www.cnbc.com/id/10001147/device/rss/rss.html"
 "Ars Technica" = "https://feeds.arstechnica.com/arstechnica/index"
