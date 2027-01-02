@@ -212,7 +212,7 @@ What you may notice:
 - **`today`, `topic`, `crawl --update` and `crawl --concurrency auto`** are new.
 - The HTML cleaning and Markdown rules are ported one by one, with their tests.
 
-There is no OCR, as in the original. Sites see `Newscrawler/0.9.3` at the end of the User-Agent; `--user-agent` changes it.
+There is no OCR, as in the original. Sites see `Newscrawler/1.0.0` at the end of the User-Agent; `--user-agent` changes it.
 
 ## Tests
 
