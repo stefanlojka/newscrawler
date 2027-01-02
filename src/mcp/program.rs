@@ -68,7 +68,7 @@ impl Host for ForTools {
             ..CloudCall::default()
         };
         match cloud.send(HOSTED_MCP, call).await {
-            Ok(mut r) => Reply { status: r.status, body: body_text(&mut r).unwrap_or_default() },
+            Ok(mut r) => Reply { status: r.status, body: body_text(&mut r).unwrap_or_default(), pause_ms: 0 },
             Err(f) => fault_reply(&f),
         }
     }

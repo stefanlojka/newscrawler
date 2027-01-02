@@ -154,7 +154,7 @@ newscrawler search "rust web crawler"                             # on Firecrawl
 
 **`--concurrency auto`** starts with 8 pages at once, and goes up to 32 while that is faster.
 
-**When a site says that there are too many requests** (HTTP 429, or with a pause it asks for), any crawl slows down and fetches those pages again, also one through `serve` or `mcp`. It asks for fewer at once. If that does not help, the site counts the pages in a time: then newscrawler finds out about how many it allows, and keeps to that. It gives up only after about 5 minutes in which hardly a page came. Without `--concurrency auto` there are never more at once than usual: 8, or the number you give.
+**When a site says that there are too many requests** (HTTP 429, or with a pause it asks for), any crawl slows down and fetches those pages again, also one through `serve` or `mcp`. It asks for fewer at once. If that does not help, the site counts the pages in a time: then newscrawler finds out about how many it allows, and keeps to that. It gives up only after about 5 minutes in which hardly a page came. Without `--concurrency auto` there are never more at once than usual: 8, or the number you give. In a batch through `serve` or `mcp`, each site has a pace of its own, so the pages of other sites do not wait. A page that a site never gives is an error there, with HTTP 429.
 
 **`--browser auto`** loads pages that build their content with JavaScript a second time, in the Chrome, Edge, Brave or Chromium that is installed on your Mac or Linux computer. `--browser always` does so with every page. Without it, such a page comes with a warning. `NEWSCRAWLER_BROWSER` names another program. Good to know:
 

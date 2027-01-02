@@ -22,7 +22,7 @@ const PATIENCE_MS: u64 = 20_000;
 const PATIENCE_MOST_MS: u64 = 240_000;
 
 /// How many pages a site allows in a time.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Rate {
     per_s: f64,
     next_ms: f64,
@@ -82,7 +82,7 @@ pub enum Strain {
     Failing,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Pace {
     /// Where it began. It goes below only when the site refuses.
     start: usize,

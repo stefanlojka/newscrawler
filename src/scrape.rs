@@ -295,6 +295,9 @@ pub async fn scrape_local(tools: &Tools, url: &str, spec: &Arc<ScrapeSpec>, way:
         l = in_browser(b, l, spec, way, away).await;
     }
     l.pause_ms = pause;
+    if let Scraped::Page(p) = &mut l.got {
+        p.pause_ms = pause;
+    }
     let kept: Vec<&str> = spec.headers.iter().filter(|(n, _)| away && api::is_private_header(n)).map(|(n, _)| n.as_str()).collect();
     if let Scraped::Page(p) = &mut l.got
         && !kept.is_empty()

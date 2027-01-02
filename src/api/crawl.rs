@@ -4,6 +4,7 @@
 use super::pace::{PACE_MOST, PACE_START, Pace, Strain};
 use super::robots::{Robots, robots_allowed};
 use super::scope::*;
+use super::sites::{LEFT_ALONE, Sites, Turn};
 use super::{Fault, ScrapeSpec, bad};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use url::Url;
@@ -241,6 +242,8 @@ pub struct Crawl {
     pace: Option<Pace>,
     /// Whether its width was asked for, and not found out.
     fixed: bool,
+    /// Only for a batch: the sites its pages are on, and which page is next.
+    sites: Option<Sites>,
     scope: Scope,
     robots: Robots,
     /// Per-origin robots.txt cache for subdomains and external hosts when robots.txt is obeyed.
@@ -321,13 +324,13 @@ const SEARCH_MS: u64 = 10_000;
 const SITEMAP_URLS: usize = 50_000;
 /// The most that all pauses for Retry-After may come to.
 const PAUSES_MS: u64 = 30_000;
-const PAUSES_AT_OWN_PACE_MS: u64 = 300_000;
+pub(super) const PAUSES_AT_OWN_PACE_MS: u64 = 300_000;
 /// Each page that comes then allows so much more: a site that gives its pages in portions is worth the wait.
-const PAUSE_EARNED_MS: u64 = 5000;
+pub(super) const PAUSE_EARNED_MS: u64 = 5000;
 /// How often one page may be put off.
-const PUT_OFF_MAX: usize = 5;
+pub(super) const PUT_OFF_MAX: usize = 5;
 /// After so many answers in a row that ask for a longer pause, the site is left alone.
-const REFUSALS_MAX: usize = 3;
+pub(super) const REFUSALS_MAX: usize = 3;
 const ROBOTS_TIMEOUT_MS: u64 = 10_000;
 const SITEMAP_TIMEOUT_MS: u64 = 15_000;
 
@@ -355,6 +358,7 @@ impl Crawl {
             spec,
             pace: None,
             fixed: false,
+            sites: None,
             scope,
             robots: Robots::default(),
             other_robots: HashMap::new(),
@@ -428,7 +432,11 @@ impl Crawl {
     pub fn batch(b: BatchSpec) -> Crawl {
         let spec = CrawlSpec { limit: b.urls.len(), concurrency: b.concurrency.clamp(1, 128), page: b.page, ..CrawlSpec::default() };
         let mut c = Crawl::machine(Kind::Batch, spec, Scope::default(), Stage::Pages, 0);
+        let mut sites = Sites::new(c.spec.concurrency);
+        b.urls.iter().enumerate().for_each(|(i, u)| sites.add(i, u, 0));
+        c.sites = Some(sites);
         c.stops = b.urls.into_iter().map(|u| Stop::at(u, 0, 0)).collect();
+        c.sent = c.stops.len();
         c
     }
 
@@ -571,8 +579,11 @@ impl Crawl {
     }
 
     /// Whether a page is fetched again, because it may have failed only for too many at once. If so, there
-    /// is no need for `landed`. It is never so without a pace.
+    /// is no need for `landed`. It is never so without a pace, but for a batch, whose sites have one each.
     pub fn once_more(&mut self, task: &Task, got: &Landed, now_ms: u64) -> bool {
+        if self.sites.is_some() {
+            return matches!(got, Landed::Failed(f) if f.code == "HTTP_ERROR" && f.error == "HTTP 429") && self.site_refused(task, 0, now_ms);
+        }
         let was = (self.width(), self.a_minute());
         let (Some(pace), Landed::Failed(f), Purpose::Page) = (&mut self.pace, got, task.purpose) else { return false };
         let how = match (f.code.as_str(), f.error.as_str()) {
@@ -598,6 +609,21 @@ impl Crawl {
         self.active -= 1;
         self.later.push_back((task.index, self.sent));
         true
+    }
+
+    /// The site of a page of a batch says that there are too many requests. Answers whether the page is
+    /// fetched again.
+    fn site_refused(&mut self, task: &Task, wait_ms: u64, now_ms: u64) -> bool {
+        let Some(sites) = self.sites.as_mut().filter(|_| self.stage != Stage::Done && self.active > 0) else { return false };
+        let r = sites.refused(task.index, wait_ms, now_ms);
+        self.told.extend(r.told);
+        for i in r.left {
+            self.miss(i, Fault::new("HTTP_ERROR", LEFT_ALONE), now_ms);
+        }
+        if r.again {
+            self.active -= 1;
+        }
+        r.again
     }
 
     /// Takes back pages that failed, when they no longer meet the same crowd: when the width went down
@@ -651,7 +677,8 @@ impl Crawl {
     pub fn counts(&self) -> (usize, usize) {
         let pending: usize = self.pending_robots.values().map(Vec::len).sum();
         let reading = usize::from(self.stage == Stage::Sitemaps && self.maps_out > 0);
-        let waiting = self.active + reading + self.again.len() + self.later.len() + (self.stops.len() - self.sent) + pending;
+        let of_sites = self.sites.as_ref().map_or(0, Sites::waiting);
+        let waiting = self.active + of_sites + reading + self.again.len() + self.later.len() + (self.stops.len() - self.sent) + pending;
         let total = (self.kept + waiting).min(self.spec.limit.max(self.kept));
         (if self.stage == Stage::Done { self.kept } else { total }, self.kept)
     }
@@ -964,6 +991,13 @@ impl Crawl {
                 named: false,
             });
         }
+        if let Some(sites) = self.sites.as_mut().filter(|_| self.active < self.spec.concurrency) {
+            match sites.take(now_ms) {
+                Turn::Page(index) => return Step::Fetch(self.page_task(index)),
+                Turn::Rest { until_ms } => return Step::Wait { ms: until_ms - now_ms },
+                Turn::Nothing => {}
+            }
+        }
         self.take_back();
         if !self.gave_up && (!self.again.is_empty() || self.sent < self.stops.len()) && self.kept + self.active < self.spec.limit {
             if self.active >= self.width() {
@@ -974,25 +1008,11 @@ impl Crawl {
                 return Step::Wait { ms: at_ms - now_ms };
             }
             let index = self.again.pop_front().unwrap_or_else(|| self.take_next());
-            self.active += 1;
+            let task = self.page_task(index);
             if let Some(p) = &mut self.pace {
                 p.began(index, self.active, now_ms);
             }
-            let stop = &self.stops[index];
-            return Step::Fetch(Task {
-                url: stop.url.clone(),
-                purpose: Purpose::Page,
-                timeout_ms: self.spec.page.timeout_ms,
-                follow: self.kind != Kind::Crawl,
-                want_links: match self.kind {
-                    Kind::Crawl => stop.depth < self.spec.max_depth && self.spec.sitemap != SitemapUse::Only,
-                    Kind::Batch => false,
-                    Kind::Map => true,
-                },
-                site: self.scope.domain.clone(),
-                index,
-                named: self.kind == Kind::Batch || is_same_site(&self.spec.url, &stop.url),
-            });
+            return Step::Fetch(task);
         }
         if self.active > 0 {
             return Step::Busy;
@@ -1002,6 +1022,26 @@ impl Crawl {
             self.told.push(format!("Up to {} pages were fetched at once.", p.peak()));
         }
         Step::Done
+    }
+
+    /// The task for a page, which is on its way from here on.
+    fn page_task(&mut self, index: usize) -> Task {
+        self.active += 1;
+        let stop = &self.stops[index];
+        Task {
+            url: stop.url.clone(),
+            purpose: Purpose::Page,
+            timeout_ms: self.spec.page.timeout_ms,
+            follow: self.kind != Kind::Crawl,
+            want_links: match self.kind {
+                Kind::Crawl => stop.depth < self.spec.max_depth && self.spec.sitemap != SitemapUse::Only,
+                Kind::Batch => false,
+                Kind::Map => true,
+            },
+            site: self.scope.domain.clone(),
+            index,
+            named: self.kind == Kind::Batch || is_same_site(&self.spec.url, &stop.url),
+        }
     }
 
     /// How many tasks like this are on their way. Sitemaps have a count of their own, because the pages
@@ -1047,6 +1087,9 @@ impl Crawl {
             }
             Purpose::Page => {}
         }
+        if let Some(sites) = &mut self.sites {
+            sites.came(task.index, now_ms);
+        }
         if let Some(p) = &mut self.pace {
             p.came(task.index, now_ms);
             self.paused_ms = self.paused_ms.saturating_sub(PAUSE_EARNED_MS);
@@ -1091,14 +1134,17 @@ impl Crawl {
 
     /// For a task that the site answered with "come back in `wait_ms`". Answers whether the job does: it
     /// then fetches nothing until that is over, and asks for the same thing again. If it does not, hand in
-    /// what came with `landed`. Pages of a batch are on many sites, and one does not hold up the others.
+    /// what came with `landed`. In a batch only that site waits, and the others go on.
     pub fn put_off(&mut self, task: &Task, wait_ms: u64, now_ms: u64) -> bool {
         self.hold(task, wait_ms, now_ms, true)
     }
 
     /// The same, and whether the site `asked` for just this pause.
     fn hold(&mut self, task: &Task, wait_ms: u64, now_ms: u64, asked: bool) -> bool {
-        if self.stage == Stage::Done || *self.out(task.purpose) == 0 || self.kind == Kind::Batch {
+        if self.sites.is_some() {
+            return self.site_refused(task, wait_ms, now_ms);
+        }
+        if self.stage == Stage::Done || *self.out(task.purpose) == 0 {
             return false;
         }
         let page = task.purpose == Purpose::Page;
@@ -1160,7 +1206,7 @@ impl Crawl {
             return;
         }
         for &i in &left {
-            self.miss(i, Fault::new("HTTP_ERROR", "not fetched, because the site asks for a longer pause than newscrawler makes"), now_ms);
+            self.miss(i, Fault::new("HTTP_ERROR", LEFT_ALONE), now_ms);
         }
         self.told.push(format!(
             "The site asks for a longer pause than newscrawler makes ({} s in all), so {} more page(s) were not fetched.",

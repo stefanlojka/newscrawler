@@ -201,3 +201,30 @@ fn subrange_batch_cancel_promotes_deduped_dependents_and_running_dedup_tracks_st
     assert_eq!(b.find("j1").unwrap().ops[2].state, State::Completed);
     assert_eq!(b.find("j1").unwrap().ops[3].state, State::Completed);
 }
+
+#[test]
+fn a_scrape_that_its_site_refuses_waits_and_is_done_again() {
+    use super::super::batch::{Batches, Op, State};
+    let op = |url: &str| Op::new(url.into(), url.into(), String::new(), json!({}), String::new(), url.into(), 1);
+    let states = |b: &Batches| b.find("j").unwrap().ops.iter().map(|o| o.state).collect::<Vec<_>>();
+    let mut b = Batches::default();
+    b.create_with_ops("j", json!(null), vec![op("https://a.com/1"), op("https://a.com/1"), op("https://b.com/")], 1, 0).unwrap();
+    let job = b.take(0).unwrap();
+    assert!(b.take(0).is_none() && b.wakes(0).is_none(), "one at once, and it is on its way");
+    assert!(b.refused(&job, 2000, 10));
+    assert_eq!(states(&b), [State::Queued; 3]);
+    // The other site does not wait.
+    let other = b.take(10).unwrap();
+    b.land(&other, Ok("{}".into()), 20);
+    assert!(b.take(20).is_none());
+    assert_eq!((b.wakes(20), b.wakes(20)), (Some(2010), None));
+    let job = b.take(2010).unwrap();
+    b.land(&job, Ok("{}".into()), 2020);
+    assert_eq!(states(&b), [State::Completed; 3]);
+    // One that waits can be cancelled, and then nobody has to come back.
+    b.add("j", vec![op("https://a.com/2")], 0, 2020).unwrap();
+    let job = b.take(3000).unwrap();
+    assert!(b.refused(&job, 2000, 3000));
+    assert_eq!(b.cancel("j", 0, None, 3001), 1);
+    assert!(b.wakes(3001).is_none() && b.take(9000).is_none() && b.left("j", 0, None) == 0);
+}

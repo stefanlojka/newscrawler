@@ -129,15 +129,34 @@ impl<H: Host> Session<H> {
     /// Starts the scrapes of batches that have a place.
     fn pump_batches(self: &Arc<Self>) {
         loop {
-            let Some(job) = self.book().take(wall_ms()) else { return };
-            tokio::spawn(self.clone().batch_scrape(job));
+            let now = wall_ms();
+            let job = self.book().take(now);
+            if let Some(job) = job {
+                tokio::spawn(self.clone().batch_scrape(job));
+                continue;
+            }
+            let wakes = self.book().wakes(now);
+            if let Some(at) = wakes {
+                let s = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(at - now)).await;
+                    s.pump_batches();
+                });
+            }
+            return;
         }
     }
 
     fn batch_scrape(self: Arc<Self>, job: Job) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let r = self.host.call(post("/v2/scrape", job.body.clone())).await;
-            let done = page_of("firecrawl_scrape", &r).map(|v| v.to_string()).map_err(|_| {
+            let page = page_of("firecrawl_scrape", &r);
+            let too_many = page.as_ref().is_ok_and(|v| v["metadata"]["statusCode"] == 429);
+            if (too_many || r.pause_ms > 0) && self.book().refused(&job, r.pause_ms, wall_ms()) {
+                self.pump_batches();
+                return;
+            }
+            let done = page.map(|v| v.to_string()).map_err(|_| {
                 let v = parsed(&r.body).unwrap_or_default();
                 let error = match text_at(&v, "error") {
                     "" => format!("The scrape failed (HTTP {})", r.status),
@@ -146,6 +165,7 @@ impl<H: Host> Session<H> {
                 let code = text_at(&v, "code");
                 (error, if code.is_empty() { status_code(r.status) } else { code.into() })
             });
+            let done = if too_many { Err(("The site says that there are too many requests (HTTP 429).".into(), "HTTP_ERROR".into())) } else { done };
             self.book().land(&job, done, wall_ms());
             self.pump_batches();
         })
@@ -174,7 +194,7 @@ impl<H: Host> Session<H> {
     fn api_error(c: &BatchCall<'_>, status: u16, message: impl Into<String>) -> Turn {
         let message = message.into();
         let body = json!({ "success": false, "error": message }).to_string();
-        Turn::Here(answered(c.name, &Reply { status, body }).err().unwrap_or_else(|| Answer::told(message)))
+        Turn::Here(answered(c.name, &Reply { status, body, pause_ms: 0 }).err().unwrap_or_else(|| Answer::told(message)))
     }
 
     /// For a batch this session does not have.

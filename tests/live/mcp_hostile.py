@@ -3,7 +3,7 @@
 
 Loopback only. Settings files are made in a temporary folder that stands in for the home folder.
 """
-import json, os, random, shutil, socket, stat, subprocess, sys, tempfile, threading, time
+import http.server, json, os, random, shutil, socket, stat, subprocess, sys, tempfile, threading, time
 NEWSCRAWLER = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "target/release/newscrawler")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("NEWSCRAWLER_", "FIRECRAWL", "CLAUDE_", "CODEX_", "GEMINI_", "XDG_"))} | {"FIRECRAWL_CLOUD": "off"}
 results = []; WINDOWS = os.name == "nt"
@@ -84,6 +84,26 @@ m.raw(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId
 m.tool("s", "firecrawl_batch_create", ops=[{"op": "scrape", "url": f"{S}/hang{i}"} for i in range(30)], **{"async": True}); job = json.loads(text(m.got("s")))["job"]; time.sleep(0.3)
 m.tool("c", "firecrawl_batch_cancel", jobId=job["id"]); c = json.loads(text(m.got("c"))); check("mcp: a batch runs 8 at once and the rest can be cancelled", c["cancelledOps"] == 22 and c["job"]["counts"]["running"] == 8, c["job"]["counts"])
 code, took = m.end(); check("mcp: ends at once when only batches and cancelled calls run", code == 0 and took < 2, (code, took))
+
+class Limited(http.server.BaseHTTPRequestHandler):
+    """Gives ten pages a second, and then says for how long it gives none."""
+    protocol_version = "HTTP/1.1"; has, last, lock, asked = 10.0, time.time(), threading.Lock(), []
+    def log_message(self, *a): pass
+    def do_GET(self):
+        L = Limited
+        with L.lock:
+            t = time.time(); L.has = min(10.0, L.has + (t - L.last) * 10); L.last = t; gives = L.has >= 1 and not self.path.startswith("/never"); L.has -= gives; L.asked.append((t, self.path))
+        b = f"<main><h1>Page</h1><p>This is {self.path}</p></main>".encode() if gives else b"too many"
+        self.send_response(200 if gives else 429); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(b)))
+        if self.path.startswith("/never"): self.send_header("Retry-After", "3600")
+        elif not gives: self.send_header("Retry-After", "1")
+        self.end_headers(); self.wfile.write(b)
+def limited():
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Limited); s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start(); return f"http://127.0.0.1:{s.server_address[1]}"
+m = Mcp(); A, B = limited(), limited(); ops = [{"op": "scrape", "url": u} for i in range(40) for u in ([f"{A}/p{i}", f"{B}/never{i}"] if i < 8 else [f"{A}/p{i}"])]
+m.tool("l", "firecrawl_batch_create", ops=ops, concurrency=16, **{"async": False}); job = json.loads(text(m.got("l", 60)))["job"]
+check("mcp: a batch fetches a page again when its site says too many requests, and leaves one alone that wants an hour", job["counts"]["completed"] == 40 and job["counts"]["failed"] == 8 and job["errorCodes"] == {"HTTP_ERROR": 8} and len([p for _, p in Limited.asked if p.startswith("/p")]) < 80, (job, len(Limited.asked)))
+m.end()
 
 m = Mcp(); m.tool(1, "firecrawl_batch_create", ops=[{"op": "scrape", "url": f"{S}/hang"}]); time.sleep(0.3); m.p.terminate(); check("mcp: a signal ends it", m.p.wait(5) is not None)
 m = Mcp(); m.raw(b'{"jsonrpc":"2.0","id":1,"method":"ping"}'); code, took = m.end(); check("mcp: a last line without an end is answered", code == 0 and m.lines and m.lines[0]["id"] == 1, m.lines)

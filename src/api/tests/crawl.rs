@@ -375,10 +375,12 @@ fn a_pause_leaves_the_sites_crawl_delay_as_it_is_and_a_sitemap_that_cant_be_wait
 }
 
 #[test]
-fn the_pages_of_a_batch_are_on_many_sites_so_none_waits_for_another() {
-    let mut c = batch(&["https://e.com/a", "https://e.com/b/"]);
-    let (_, over) = drive_slowly(&mut c, &site(), 2, |path, _, _| if path == "/a" { 5000 } else { 0 });
-    assert!(over < 100 && c.errors.len() == 1 && c.counts().1 == 1);
+fn a_site_of_a_batch_that_asks_for_a_pause_gets_it_and_the_others_go_on() {
+    let mut c = batch(&["https://e.com/a", "https://e.com/b/", "https://other.com/", "https://docs.e.com/d"]);
+    let (asked, over) = drive_slowly(&mut c, &site(), 1, |path, before, _| if path == "/a" && before == 0 { 5000 } else { 0 });
+    assert_eq!(asked, ["/a", "https://other.com/", "https://docs.e.com/d", "/b/", "/a"]);
+    assert!((5000..5100).contains(&over) && c.errors.is_empty() && c.counts() == (4, 4), "{over} {:?}", c.errors);
+    assert_eq!(c.told, ["e.com says that there are too many requests, so it is asked for fewer."]);
 }
 
 /// A site with `n` sitemaps of ten pages each. Page 3 of each is a guide.

@@ -22,7 +22,7 @@ pub fn status_of(code: &str) -> u16 {
 
 impl Reply {
     pub fn ok(body: &Fields) -> Reply {
-        Reply { status: 200, body: body.object() }
+        Reply { status: 200, body: body.object(), pause_ms: 0 }
     }
 }
 
@@ -38,7 +38,7 @@ pub fn fault_reply(f: &Fault) -> Reply {
     o.flag("success", false);
     o.text("code", &f.code);
     o.text("error", &f.error);
-    Reply { status: status_of(&f.code), body: o.object() }
+    Reply { status: status_of(&f.code), body: o.object(), pause_ms: 0 }
 }
 
 /// For a call that `read` answers with `Forward`, when the host has no Cloud.
@@ -123,7 +123,8 @@ pub fn scrape_reply(asked: &str, spec: &ScrapeSpec, s: &Scraped) -> Reply {
         Ok(doc) => {
             let mut o = success();
             o.raw("data", &doc);
-            Reply::ok(&o)
+            let pause_ms = if let Scraped::Page(p) = s { p.pause_ms } else { 0 };
+            Reply { pause_ms, ..Reply::ok(&o) }
         }
     }
 }

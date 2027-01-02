@@ -73,8 +73,7 @@ pub struct Brought {
 }
 
 /// Fetches what one task of a crawl, a batch or a map asks for. With `strict`, a page that is not
-/// there is an error; otherwise it is what the site answered. To a crawl, "too many requests" is never a
-/// page: it asks again, unless it is a batch, whose addresses are on many sites.
+/// there is an error; otherwise it is what the site answered. "Too many requests" is never a page.
 pub async fn run_task(tools: &Tools, t: &Task, spec: &Arc<ScrapeSpec>, strict: bool) -> Brought {
     let only = |landed, pause_ms| Brought { landed, page: None, pause_ms };
     match t.purpose {
@@ -94,9 +93,8 @@ pub async fn run_task(tools: &Tools, t: &Task, spec: &Arc<ScrapeSpec>, strict: b
             if let Some(to) = l.moved {
                 return only(Landed::Moved { to }, 0);
             }
-            let of_one_site = !t.follow;
             let url = match &l.got {
-                Scraped::Page(p) if (strict && p.status >= 400) || (of_one_site && p.status == 429) => {
+                Scraped::Page(p) if p.status == 429 || (strict && p.status >= 400) => {
                     return only(Landed::Failed(Fault::new("HTTP_ERROR", format!("HTTP {}", p.status))), l.pause_ms);
                 }
                 Scraped::Failed(f) => return only(Landed::Failed(f.clone()), l.pause_ms),

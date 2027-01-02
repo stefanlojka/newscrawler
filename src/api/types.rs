@@ -21,10 +21,12 @@ impl Default for Request {
 }
 
 /// Always application/json.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    /// How long the site of a scraped page asks to be left alone, in ms, for the host alone; 0 when it does not.
+    pub pause_ms: u64,
 }
 
 /// Why something was not done: a code programs can test, and one sentence for people.
@@ -147,6 +149,8 @@ pub struct Page {
     /// Whether it is a web page that builds its content with JavaScript, which did not run. It is not
     /// written with the document either.
     pub scripted: bool,
+    /// How long the site asks to be left alone, in ms; 0 when it does not. It is not written either.
+    pub pause_ms: u64,
     pub warnings: Vec<String>,
 }
 
@@ -167,6 +171,7 @@ impl Default for Page {
             blocked: false,
             unread: false,
             scripted: false,
+            pause_ms: 0,
             warnings: vec![],
         }
     }

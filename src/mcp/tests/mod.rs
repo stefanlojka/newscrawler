@@ -46,7 +46,7 @@ impl Site {
 }
 
 fn ok(v: Value) -> Reply {
-    Reply { status: 200, body: v.to_string() }
+    Reply { status: 200, body: v.to_string(), pause_ms: 0 }
 }
 
 fn number(query: &str, name: &str) -> usize {
@@ -55,10 +55,10 @@ fn number(query: &str, name: &str) -> usize {
 
 fn scraped(url: &str) -> Reply {
     if url.contains("down") {
-        return Reply { status: 502, body: json!({ "success": false, "code": "FETCH_FAILED", "error": "could not connect" }).to_string() };
+        return Reply { status: 502, body: json!({ "success": false, "code": "FETCH_FAILED", "error": "could not connect" }).to_string(), pause_ms: 0 };
     }
     if url.contains("odd") {
-        return Reply { status: 500, body: "<html>".into() };
+        return Reply { status: 500, body: "<html>".into(), pause_ms: 0 };
     }
     if url.contains(".pdf") {
         return ok(json!({ "success": true, "data": { "rawBase64": "JVBERi0xLjc=", "metadata": { "contentType": "application/octet-stream" } } }));
@@ -86,7 +86,7 @@ impl Host for Site {
                     json!({ "success": true, "status": "completed", "completed": 45, "total": 45, "creditsUsed": 0, "expiresAt": "later", "data": docs.collect::<Vec<_>>() }),
                 )
             }
-            _ => Reply { status: 404, body: json!({ "success": false, "code": "JOB_NOT_FOUND", "error": "No such crawl." }).to_string() },
+            _ => Reply { status: 404, body: json!({ "success": false, "code": "JOB_NOT_FOUND", "error": "No such crawl." }).to_string(), pause_ms: 0 },
         }
     }
 
@@ -97,7 +97,7 @@ impl Host for Site {
             return ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": content, "isError": message.contains("blood") } }));
         }
         if message.contains("nokey") {
-            return Reply { status: 401, body: json!({ "success": false, "error": "Unauthorized: Invalid token" }).to_string() };
+            return Reply { status: 401, body: json!({ "success": false, "error": "Unauthorized: Invalid token" }).to_string(), pause_ms: 0 };
         }
         if message.contains("noerr") {
             return ok(json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": "bad" } }));
@@ -108,12 +108,12 @@ impl Host for Site {
         let body = format!(
             ": hello\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}\n\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{result}}}\n\n"
         );
-        Reply { status: 200, body }
+        Reply { status: 200, body, pause_ms: 0 }
     }
 
     async fn parse(&self, path: &str, content_type: &str, _options: &str) -> Reply {
         if path == "gone.pdf" {
-            return Reply { status: 400, body: json!({ "success": false, "code": "BAD_REQUEST", "error": "gone.pdf: no such file" }).to_string() };
+            return Reply { status: 400, body: json!({ "success": false, "code": "BAD_REQUEST", "error": "gone.pdf: no such file" }).to_string(), pause_ms: 0 };
         }
         ok(json!({ "success": true, "data": { "markdown": format!("{content_type} {}", lines(5000)) } }))
     }

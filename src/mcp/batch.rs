@@ -1,7 +1,7 @@
 //! Batches of scrapes that run on this machine, in memory, for as long as the session.
 
 use super::json::{Obj, or_null, parsed};
-use crate::api::time_text;
+use crate::api::{LEFT_ALONE, Sites, Turn, time_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -72,8 +72,8 @@ pub struct Batch {
     /// Scrapes at once.
     limit: usize,
     running: usize,
-    /// No operation before this one is queued.
-    next: usize,
+    /// Which queued operation is next, by how their sites take it.
+    sites: Sites,
     pub ops: Vec<Op>,
     /// Where an operation with this key is.
     places: HashMap<String, usize>,
@@ -138,6 +138,8 @@ const EXPORTS_SHOWN: usize = 5;
 #[derive(Default)]
 pub struct Batches {
     all: Vec<Batch>,
+    /// When somebody will ask for the next scrape, if all sites rest.
+    wakes_ms: Option<u64>,
 }
 
 impl Batches {
@@ -173,7 +175,7 @@ impl Batches {
             updated: now,
             limit: BATCH_DEFAULT,
             running: 0,
-            next: 0,
+            sites: Sites::new(BATCH_WORKERS),
             ops: vec![],
             places: HashMap::new(),
             exports: vec![],
@@ -216,7 +218,23 @@ impl Batches {
         if self.all.iter().map(|b| b.running).sum::<usize>() >= BATCH_WORKERS {
             return None;
         }
-        self.all.iter_mut().filter_map(|b| b.has_next().then_some(b)).min_by_key(|b| b.running).map(|b| b.take(now))
+        self.all.iter_mut().filter_map(|b| matches!(b.turn(now), Turn::Page(_)).then_some(b)).min_by_key(|b| b.running).and_then(|b| b.take(now))
+    }
+
+    /// When to ask `take` again although nothing landed: once a site has rested. It says so only once.
+    pub fn wakes(&mut self, now: u64) -> Option<u64> {
+        let rested = self.all.iter_mut().filter_map(|b| if let Turn::Rest { until_ms } = b.turn(now) { Some(until_ms) } else { None }).min()?;
+        if self.wakes_ms.is_some_and(|w| now < w && w <= rested) {
+            return None;
+        }
+        self.wakes_ms = Some(rested);
+        Some(rested)
+    }
+
+    /// The site says that there are too many requests, and asks to be left alone for `pause` ms if that is
+    /// not 0. Answers whether the scrape is done again. If not, `land` takes what came.
+    pub fn refused(&mut self, job: &Job, pause: u64, now: u64) -> bool {
+        self.find_mut(&job.batch).is_some_and(|b| b.refused(job.op, pause, now))
     }
 
     /// Notes how a scrape ended: with `data`, or with an error and its code.
@@ -268,9 +286,10 @@ impl Batches {
                         b.ops[m].source = Some(promoted);
                     }
                 }
-                b.next = b.next.min(promoted);
+                b.sites.add(promoted, &b.ops[promoted].url, now);
             }
         }
+        b.sites.keep(|k| b.ops[k].state == State::Queued, now);
         cancelled
     }
 
@@ -317,31 +336,53 @@ impl Batch {
                 }
             } else {
                 self.places.insert(o.key.clone(), place);
+                self.sites.add(place, &o.url, now);
             }
             self.ops.push(o);
         }
     }
 
-    fn has_next(&mut self) -> bool {
-        let waits = |o: &Op| o.state == State::Queued && o.source.is_none();
-        self.next += self.ops[self.next..].iter().take_while(|o| !waits(o)).count();
-        self.running < self.limit && self.next < self.ops.len()
+    /// What is next, within the limit.
+    fn turn(&mut self, now: u64) -> Turn {
+        if self.running < self.limit { self.sites.turn(now) } else { Turn::Nothing }
     }
 
-    fn take(&mut self, now: u64) -> Job {
-        let n = self.next;
-        self.next += 1;
-        self.running += 1;
-        for (k, o) in self.ops.iter_mut().enumerate().skip(n) {
-            if (k == n || o.source == Some(n)) && o.state == State::Queued {
-                (o.state, o.started) = (State::Running, now);
+    /// An operation and those that share its result go from one state to another.
+    fn pass(&mut self, op: usize, from: State, to: State, started: u64) {
+        for (k, o) in self.ops.iter_mut().enumerate().skip(op) {
+            if (k == op || o.source == Some(op)) && o.state == from {
+                (o.state, o.started) = (to, started);
             }
         }
-        Job { batch: self.id.clone(), op: n, body: self.ops[n].body.clone() }
+    }
+
+    fn take(&mut self, now: u64) -> Option<Job> {
+        let Turn::Page(n) = self.sites.take(now) else { return None };
+        self.running += 1;
+        self.pass(n, State::Queued, State::Running, now);
+        Some(Job { batch: self.id.clone(), op: n, body: self.ops[n].body.clone() })
+    }
+
+    fn refused(&mut self, op: usize, pause: u64, now: u64) -> bool {
+        let r = self.sites.refused(op, pause, now);
+        for k in r.left {
+            self.end(k, Err((LEFT_ALONE.into(), "HTTP_ERROR".into())), now);
+        }
+        if r.again {
+            self.running -= 1;
+            self.updated = now;
+            self.pass(op, State::Running, State::Queued, 0);
+        }
+        r.again
     }
 
     fn land(&mut self, op: usize, done: Result<String, (String, String)>, now: u64) {
         self.running -= 1;
+        self.sites.came(op, now);
+        self.end(op, done, now);
+    }
+
+    fn end(&mut self, op: usize, done: Result<String, (String, String)>, now: u64) {
         self.updated = now;
         let (state, data, (error, code)) = match done {
             Ok(data) => (State::Completed, data, Default::default()),
